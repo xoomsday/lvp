@@ -6,8 +6,7 @@
     <link rel="stylesheet" href="lvp.css" />
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="favicon.ico" type="image/x-icon" />
-    <script type="text/javascript" src="lvp.js" defer></script>
-    <script type="text/javascript" src="indexeddb.js" defer></script>
+    <script type="module" src="lvp.js"></script>
   </head>
 
   <body>
@@ -16,47 +15,47 @@
         <label title="Choose video files to play"
                style="visibility: visible;" class="alwaysshown">
           <div style="display:inline">📁</div>
-          <button onclick="open_files()"
+          <button id="openBtn"
                   style="display:none"></button>
         </label>
         <label title="Play">
           <div style="display:inline">▶</div>
-          <button onclick="play_from_focus()"
+          <button id="playBtn"
                   style="display:none"></button>
         </label>
         <label title="Save selected files" id="saveTool">
           <div style="display:inline">💾</div>
-          <button onclick="save_selected_files()"
+          <button id="saveBtn"
                   style="display:none"></button>
         </label>
         <label title="Move selected videos to another playlist" id="moveTool">
           <div style="display:inline">🚚</div>
-          <button onclick="playlist_move()"
+          <button id="moveBtn"
                   style="display:none"></button>
         </label>
         <label title="Remove selected videos from the playlist" id="removeTool">
           <div style="display:inline">🗑</div>
-          <button onclick="playlist_remove()"
+          <button id="removeBtn"
                   style="display:none"></button>
         </label>
         <div style="display: inline; position: absolute;
                     font-size: 8pt;
                     right: 2px; top: 0; opacity: 0.3"
              class="alwaysshown"
-             id="dateStamp">20260729.1245</div>
+             id="dateStamp">20261211.1428</div>
         <div id="playlist-controls" class="alwaysshown"
              style="display: inline-block; font-size: 14pt;
                     vertical-align: middle; margin-left: 10px;">
-          <select id="playlistSelect" onchange="on_playlist_change()"></select>
-          <button onclick="playlist_new()" title="New playlist">➕</button>
-          <button id="playlistRenameBtn" onclick="playlist_rename()" title="Rename playlist">✏️</button>
-          <button id="playlistDeleteBtn" onclick="playlist_delete()" title="Delete playlist">🗑️</button>
+          <select id="playlistSelect"></select>
+          <button id="playlistNewBtn" title="New playlist">➕</button>
+          <button id="playlistRenameBtn" title="Rename playlist">✏️</button>
+          <button id="playlistDeleteBtn" title="Delete playlist">🗑️</button>
         </div>
       </div>
       <div id="playlist"></div>
     </div>
 
-    <div id="videopane" style="display: none" tabindex="1">
+    <div id="videopane" hidden tabindex="1">
       <video id="video" controls></video>
       <div id="speedLabel" class="labelstring"></div>
       <div id="loopLabel" class="labelstring"></div>
@@ -74,14 +73,14 @@
 
     <div id="move-modal" class="modal">
       <div class="modal-content" style="max-width: 400px;">
-        <span class="close-button" onclick="toggle_move_modal(true)">&times;</span>
+        <span id="moveModalCloseBtn" class="close-button">&times;</span>
         <h2 style="margin-top: 0;">Move Tracks</h2>
         <p>Move selected tracks to:</p>
         <select id="movePlaylistSelect" style="width: 100%; margin-bottom: 20px;">
         </select>
         <div style="text-align: right;">
-          <button onclick="toggle_move_modal(true)">Cancel</button>
-          <button onclick="execute_move()" style="margin-left: 10px;">Move</button>
+          <button id="moveCancelBtn">Cancel</button>
+          <button id="moveConfirmBtn" style="margin-left: 10px;">Move</button>
         </div>
       </div>
     </div>

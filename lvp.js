@@ -1,1210 +1,1089 @@
-var videoPlay;
-var videoPane;
-var playList;
-var playListPane;
-var speedLabel;
-var loopLabel;
-var timeLabel;
-var aspectLabel;
-var sizeLabel;
-var hideControlsTimeout;
-var willEndAtTime;
-var refocus;
-var scrollInterval;
-var current_playlist_name = "default";
-var currentMarks = [];
-var handledTracks = new WeakSet();
-var lastTime = -1;
-var items_to_move = [];
+import {
+    DEFAULT_PLAYLIST,
+    addHandleItems,
+    createPlaylist,
+    deletePlaylist,
+    getItemBlob,
+    listPlaylists,
+    loadPlaylist,
+    moveItems,
+    openDb,
+    removeItems,
+    renamePlaylist,
+    saveItemBlob,
+    savePlaylistOrder,
+    updateItem,
+} from './indexeddb.js';
 
-function add_video_refocus_listeners() {
-    videoPlay.addEventListener('play', refocus);
-    videoPlay.addEventListener('pause', refocus);
-    videoPlay.addEventListener('seeked', refocus);
-    videoPlay.addEventListener('volumechange', refocus);
+const APP_TITLE = 'Local Video Player';
+const LAST_PLAYLIST_KEY = 'last_playlist';
+const OVERLAY_TIMEOUT_MS = 5000;
+const SCROLL_THRESHOLD_PX = 50;
+const SCROLL_SPEED_PX = 10;
+
+const VIDEO_PICKER_OPTIONS = {
+    multiple: true,
+    types: [{
+        description: 'Videos',
+        accept: {
+            'video/*': ['.mp4', '.mov', '.avi', '.mkv', '.webm'],
+        },
+    }],
+};
+
+const dom = {};
+const handledTracks = new WeakSet();
+
+const state = {
+    mode: 'playlist',          // 'playlist' | 'video'
+    modal: null,               // null | 'help' | 'move'
+    playlists: [],
+    playlistName: DEFAULT_PLAYLIST,
+    items: [],
+    selectedIds: new Set(),
+    focusId: null,
+    anchorId: null,
+    lastRemovedIndex: -1,
+    savingStatus: new Map(),   // itemId -> 'saving' | 'error'
+    fileCache: new Map(),      // itemId -> File
+    pendingMoveIds: [],
+    playingId: null,
+    objectUrl: null,
+    loop: false,
+    lastTime: -1,
+    willEndAtTime: null,
+    overlayTimeout: null,
+    hideControlsTimeout: null,
+    scrollFrame: null,
+    loadSeq: 0,
+    playSeq: 0,
+};
+
+function cacheDom() {
+    dom.video = document.getElementById('video');
+    dom.videoPane = document.getElementById('videopane');
+    dom.playList = document.getElementById('playlist');
+    dom.playListPane = document.getElementById('playlistpane');
+    dom.tools = document.getElementById('tools');
+    dom.saveTool = document.getElementById('saveTool');
+    dom.moveTool = document.getElementById('moveTool');
+    dom.removeTool = document.getElementById('removeTool');
+    dom.playlistSelect = document.getElementById('playlistSelect');
+    dom.playlistNewBtn = document.getElementById('playlistNewBtn');
+    dom.playlistRenameBtn = document.getElementById('playlistRenameBtn');
+    dom.playlistDeleteBtn = document.getElementById('playlistDeleteBtn');
+    dom.openBtn = document.getElementById('openBtn');
+    dom.playBtn = document.getElementById('playBtn');
+    dom.saveBtn = document.getElementById('saveBtn');
+    dom.moveBtn = document.getElementById('moveBtn');
+    dom.removeBtn = document.getElementById('removeBtn');
+    dom.speedLabel = document.getElementById('speedLabel');
+    dom.loopLabel = document.getElementById('loopLabel');
+    dom.abLabel = document.getElementById('abLabel');
+    dom.titleLabel = document.getElementById('titleLabel');
+    dom.timeLabel = document.getElementById('timeLabel');
+    dom.aspectLabel = document.getElementById('aspectLabel');
+    dom.sizeLabel = document.getElementById('sizeLabel');
+    dom.labels = Array.from(document.getElementsByClassName('labelstring'));
+    dom.helpModal = document.getElementById('help-modal');
+    dom.helpCloseBtn = dom.helpModal.querySelector('.close-button');
+    dom.playlistShortcuts = document.getElementById('playlist-shortcuts');
+    dom.videoShortcuts = document.getElementById('video-shortcuts');
+    dom.moveModal = document.getElementById('move-modal');
+    dom.moveModalCloseBtn = document.getElementById('moveModalCloseBtn');
+    dom.moveCancelBtn = document.getElementById('moveCancelBtn');
+    dom.moveConfirmBtn = document.getElementById('moveConfirmBtn');
+    dom.movePlaylistSelect = document.getElementById('movePlaylistSelect');
 }
 
-function remove_video_refocus_listeners() {
-    videoPlay.removeEventListener('play', refocus);
-    videoPlay.removeEventListener('pause', refocus);
-    videoPlay.removeEventListener('seeked', refocus);
-    videoPlay.removeEventListener('volumechange', refocus);
+function getItemIndex(id) {
+    return state.items.findIndex((item) => item.id === id);
 }
 
-function resetHideControlsTimer() {
-    videoPlay.classList.remove('hide-controls');
-    clearTimeout(hideControlsTimeout);
-    var timeout = videoPlay.paused ? 5000 : 2000;
-    hideControlsTimeout = setTimeout(function() {
-        videoPlay.classList.add('hide-controls');
-    }, timeout);
+function getPlayingItem() {
+    if (!state.playingId) {
+        return null;
+    }
+    return state.items.find((item) => item.id === state.playingId) ?? null;
 }
 
-async function verify_permission(fileHandle) {
+function prettyFilename(filename) {
+    return filename.replace(/\.[a-z0-9]+$/i, '');
+}
+
+function prettyFilesize(size) {
+    const kilo = 1024;
+    const units = ['bytes', 'KB', 'MB', 'GB'];
+    let scale = 1;
+    let unitIndex = 0;
+    while (unitIndex < units.length - 1 && scale * kilo < size) {
+        scale *= kilo;
+        unitIndex++;
+    }
+    return `${(size / scale).toFixed(2)}${units[unitIndex]}`;
+}
+
+function formatLastPlayed(timestamp) {
+    return timestamp
+        ? `Last played: ${new Date(timestamp).toLocaleString()}`
+        : 'Not played yet';
+}
+
+function toHHMMSS(rawSeconds) {
+    const secNum = Math.max(0, Math.floor(Number.isFinite(rawSeconds) ? rawSeconds : 0));
+    const hours = Math.floor(secNum / 3600);
+    const minutes = Math.floor((secNum % 3600) / 60);
+    const seconds = secNum % 60;
+    const mm = String(minutes).padStart(2, '0');
+    const ss = String(seconds).padStart(2, '0');
+    if (hours === 0) {
+        return `${mm}:${ss}`;
+    }
+    return `${String(hours).padStart(2, '0')}:${mm}:${ss}`;
+}
+
+function reduceRatio(a, b) {
+    let x = a;
+    let y = b;
+    while (y) {
+        [x, y] = [y, x % y];
+    }
+    return [a / x, b / x];
+}
+
+function ratioString(a, b) {
+    if (!a || !b) {
+        return '';
+    }
+    const fuzz = [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5];
+    const target = a / b;
+    let best = null;
+    let bestDiff = Infinity;
+
+    for (const xf of fuzz) {
+        for (const yf of fuzz) {
+            if (a + xf <= 0 || b + yf <= 0) {
+                continue;
+            }
+            const candidate = reduceRatio(a + xf, b + yf);
+            if (candidate[0] + candidate[1] >= 32) {
+                continue;
+            }
+            const diff = Math.abs(target - candidate[0] / candidate[1]);
+            if (diff < bestDiff) {
+                best = candidate;
+                bestDiff = diff;
+            }
+        }
+    }
+    return best ? `${best[0]}:${best[1]}` : `${a}:${b}`;
+}
+
+function setApplicationTitle(title) {
+    document.title = title || APP_TITLE;
+}
+
+function savingGlyph(item) {
+    const status = state.savingStatus.get(item.id);
+    if (status === 'saving') {
+        return '⏳';
+    }
+    if (status === 'error') {
+        return '❗';
+    }
+    return item.saved ? '✅' : '';
+}
+
+function renderPlaylist() {
+    const fragment = document.createDocumentFragment();
+    for (const item of state.items) {
+        const row = document.createElement('div');
+        row.className = 'playlist-item';
+        row.dataset.id = item.id;
+        row.draggable = true;
+        if (state.selectedIds.has(item.id)) {
+            row.classList.add('selected');
+        }
+        if (state.focusId === item.id) {
+            row.classList.add('focused');
+        }
+
+        const saving = document.createElement('div');
+        saving.className = 'saving';
+        saving.textContent = savingGlyph(item);
+
+        const name = document.createElement('div');
+        name.className = 'filename';
+        const sizeText = item.size !== null ? prettyFilesize(item.size) : 'file';
+        name.textContent = `${prettyFilename(item.name)} (${sizeText})`;
+
+        const lastPlayed = document.createElement('div');
+        lastPlayed.className = 'last-played';
+        lastPlayed.textContent = formatLastPlayed(item.lastPlayedTime);
+
+        row.append(saving, name, lastPlayed);
+        fragment.appendChild(row);
+    }
+    dom.playList.replaceChildren(fragment);
+}
+
+function syncRowClasses() {
+    for (const row of dom.playList.children) {
+        const id = row.dataset.id;
+        row.classList.toggle('selected', state.selectedIds.has(id));
+        row.classList.toggle('focused', state.focusId === id);
+    }
+}
+
+function setToolEnabled(labelEl, buttonEl, enabled) {
+    labelEl.style.opacity = enabled ? '1.0' : '0.3';
+    labelEl.style.pointerEvents = enabled ? 'auto' : 'none';
+    buttonEl.disabled = !enabled;
+}
+
+function renderToolbar() {
+    const hasItems = state.items.length > 0;
+    const visibility = hasItems ? 'visible' : 'hidden';
+    for (const tool of dom.tools.children) {
+        if (!tool.classList.contains('alwaysshown')) {
+            tool.style.visibility = visibility;
+        }
+    }
+    if (!hasItems) {
+        return;
+    }
+
+    const hasSelection = state.items.some((item) => state.selectedIds.has(item.id));
+    const hasSavable = state.items.some(
+        (item) => state.selectedIds.has(item.id)
+            && !item.saved
+            && state.savingStatus.get(item.id) !== 'saving',
+    );
+    setToolEnabled(dom.moveTool, dom.moveBtn, hasSelection);
+    setToolEnabled(dom.removeTool, dom.removeBtn, hasSelection);
+    setToolEnabled(dom.saveTool, dom.saveBtn, hasSavable);
+}
+
+function renderPlaylistSelector() {
+    const fragment = document.createDocumentFragment();
+    for (const name of state.playlists) {
+        const option = document.createElement('option');
+        option.value = name;
+        option.textContent = name;
+        option.selected = name === state.playlistName;
+        fragment.appendChild(option);
+    }
+    dom.playlistSelect.replaceChildren(fragment);
+    dom.playlistSelect.style.display = state.playlists.length <= 1 ? 'none' : 'inline-block';
+
+    const isDefault = state.playlistName === DEFAULT_PLAYLIST;
+    dom.playlistDeleteBtn.disabled = isDefault;
+    dom.playlistRenameBtn.disabled = isDefault;
+}
+
+function renderView() {
+    const isVideo = state.mode === 'video';
+    dom.playListPane.hidden = isVideo;
+    dom.videoPane.hidden = !isVideo;
+    if (isVideo) {
+        setVideoPlaySize();
+        dom.video.focus();
+    } else {
+        if (document.fullscreenElement) {
+            document.exitFullscreen().catch(() => {});
+        }
+        dom.playListPane.focus();
+        setApplicationTitle('');
+    }
+}
+
+function openModal(kind) {
+    state.modal = kind;
+    if (kind === 'help') {
+        const isVideo = state.mode === 'video';
+        dom.playlistShortcuts.style.display = isVideo ? 'none' : 'block';
+        dom.videoShortcuts.style.display = isVideo ? 'block' : 'none';
+        dom.helpModal.classList.add('is-visible');
+    } else if (kind === 'move') {
+        dom.moveModal.classList.add('is-visible');
+        dom.movePlaylistSelect.focus();
+    }
+}
+
+function closeModal() {
+    if (!state.modal) {
+        return;
+    }
+    dom.helpModal.classList.remove('is-visible');
+    dom.moveModal.classList.remove('is-visible');
+    state.pendingMoveIds = [];
+    state.modal = null;
+    if (state.mode === 'video') {
+        dom.video.focus();
+    } else {
+        dom.playListPane.focus();
+    }
+}
+
+function persistPlaylistOrder() {
+    const itemIds = state.items.map((item) => item.id);
+    return savePlaylistOrder(state.playlistName, itemIds, state.focusId)
+        .catch((err) => console.error('Failed to save playlist:', err));
+}
+
+async function refreshPlaylists() {
+    state.playlists = await listPlaylists();
+    renderPlaylistSelector();
+}
+
+async function loadPlaylistView(name) {
+    const seq = ++state.loadSeq;
+    let loaded = await loadPlaylist(name);
+    if (!loaded && name !== DEFAULT_PLAYLIST) {
+        loaded = await loadPlaylist(DEFAULT_PLAYLIST);
+    }
+    if (seq !== state.loadSeq || !loaded) {
+        return;
+    }
+
+    state.playlistName = loaded.name;
+    state.items = loaded.items;
+    state.focusId = loaded.focusId;
+    state.selectedIds.clear();
+    state.anchorId = null;
+    state.lastRemovedIndex = -1;
+    localStorage.setItem(LAST_PLAYLIST_KEY, loaded.name);
+
+    await refreshPlaylists();
+    if (seq !== state.loadSeq) {
+        return;
+    }
+    renderPlaylist();
+    renderToolbar();
+}
+
+async function verifyPermission(fileHandle) {
     const options = { mode: 'read' };
     if (await fileHandle.queryPermission(options) === 'granted') {
         return true;
     }
-    if (await fileHandle.requestPermission(options) === 'granted') {
-        return true;
-    }
-    return false;
+    return await fileHandle.requestPermission(options) === 'granted';
 }
 
-async function open_files() {
-    if (!lvp_db) {
-        console.error("Database not initialized, cannot open files.");
-        return;
+async function ensureFileAccess(item) {
+    const cached = state.fileCache.get(item.id);
+    if (cached) {
+        return cached;
     }
+    if (item.saved) {
+        const blob = await getItemBlob(item.id);
+        if (blob) {
+            state.fileCache.set(item.id, blob);
+        }
+        return blob;
+    }
+    if (!item.handle) {
+        return null;
+    }
+    if (!await verifyPermission(item.handle)) {
+        console.log(`Permission denied for file handle: ${item.name}`);
+        return null;
+    }
+    const file = await item.handle.getFile();
+    state.fileCache.set(item.id, file);
+    if (item.size === null) {
+        item.size = file.size;
+    }
+    return file;
+}
+
+async function openFiles() {
+    let handles;
     try {
-        const handles = await window.showOpenFilePicker({
-            multiple: true,
-            types: [{
-                description: 'Videos',
-                accept: {
-                    'video/*': ['.mp4', '.mov', '.avi', '.mkv', '.webm']
-                }
-            }]
-        });
-
-        if (!handles || !handles.length)
-            return;
-
-        const was_empty = playList.childNodes.length == 0;
-
-        var transaction = lvp_db.transaction(["file_handles", "playlist"], "readwrite");
-        var store = transaction.objectStore("file_handles");
-        var playlist_store = transaction.objectStore("playlist");
-
-        const new_ids = new Array(handles.length);
-        const put_promises = handles.map((handle, index) => {
-            return new Promise((resolve, reject) => {
-                const request = store.put({
-                    "handle": handle,
-                    "last_played_time": null,
-                    "last_playback_position": 0,
-                    "marks": []
-                });
-                request.onsuccess = function(e) {
-                    new_ids[index] = e.target.result;
-                    resolve();
-                }
-                request.onerror = reject;
-            });
-        });
-
-        await Promise.all(put_promises);
-
-        // Compute new playlist files
-        var playlist_files = [];
-        var focus_id = null;
-        for (var d of playList.childNodes) {
-            if (d.classList.contains('focused')) {
-                focus_id = d.myId;
-            }
-            playlist_files.push({ "id": d.myId, "type": d.myType });
+        handles = await window.showOpenFilePicker(VIDEO_PICKER_OPTIONS);
+    } catch (err) {
+        if (err.name !== 'AbortError') {
+            console.error('Failed to open files:', err);
         }
-
-        for (const id of new_ids) {
-            playlist_files.push({ "id": id, "type": "handle" });
-        }
-
-        playlist_store.put({
-            "name": current_playlist_name,
-            "files": playlist_files,
-            "focus": focus_id
-        });
-
-        transaction.oncomplete = async function() {
-            for (let i = 0; i < handles.length; i++) {
-                await add_to_playlist(handles[i], false, new_ids[i], "handle");
-            }
-            adjust_tool_visibility();
-
-            if (was_empty && playList.childNodes.length > 0) {
-                focused_item = playList.firstChild;
-                focused_item.classList.add('focused');
-                save_playlist(current_playlist_name);
-            }
-        };
-
-    } catch (e) {
-        console.log(e);
+        return;
     }
-}
-
-async function refresh_playlist_selector() {
-    const selector = document.getElementById("playlistSelect");
-    const playlists = await get_all_playlists();
-
-    playlists.sort();
-
-    selector.innerHTML = "";
-    for (const name of playlists) {
-        const option = document.createElement("option");
-        option.value = name;
-        option.textContent = name;
-        if (name === current_playlist_name) {
-            option.selected = true;
-        }
-        selector.appendChild(option);
-    }
-
-    selector.style.display = (playlists.length <= 1) ? "none" : "inline-block";
-
-    document.getElementById("playlistDeleteBtn").disabled = (current_playlist_name === "default");
-    document.getElementById("playlistRenameBtn").disabled = (current_playlist_name === "default");
-}
-
-async function load_playlist_by_name(name) {
-    if (!lvp_db) return;
-
-    playList.innerHTML = "";
-    focused_item = null;
-    last_clicked_item = null;
-
-    const playlist = await new Promise((resolve, reject) => {
-        var transaction = lvp_db.transaction(["playlist"], "readonly");
-        var store = transaction.objectStore("playlist");
-        var request = store.get(name);
-        request.onsuccess = (e) => resolve(e.target.result);
-        request.onerror = (e) => reject(e);
-    });
-
-    if (playlist && playlist.files) {
-        const promises = playlist.files.map(item => {
-            return add_to_playlist_by_id(item.type, item.id);
-        });
-        await Promise.all(promises);
-
-        if (playlist.focus) {
-            var d = find_playlist_item_by_id(playlist.focus);
-            if (d) {
-                focused_item = d;
-                focused_item.classList.add('focused');
-            }
-        }
-        if (!focused_item && playList.childNodes.length > 0) {
-            focused_item = playList.firstChild;
-            focused_item.classList.add('focused');
-        }
-    }
-
-    current_playlist_name = name;
-    localStorage.setItem("last_playlist", name);
-    await refresh_playlist_selector();
-    adjust_tool_visibility();
-}
-
-async function on_playlist_change() {
-    const selector = document.getElementById("playlistSelect");
-    const name = selector.value;
-    if (name !== current_playlist_name) {
-        save_current_playback_info();
-        save_playlist(current_playlist_name);
-        await load_playlist_by_name(name);
-    }
-}
-
-async function playlist_new() {
-    let name = prompt("Enter name for the new playlist:");
-    if (!name) return;
-    name = name.trim();
-    if (!name) return;
-
-    const playlists = await get_all_playlists();
-    if (playlists.includes(name)) {
-        alert("A playlist with this name already exists.");
+    if (!handles || handles.length === 0) {
         return;
     }
 
-    save_current_playback_info();
-    save_playlist(current_playlist_name);
-
-    current_playlist_name = name;
-    playList.innerHTML = "";
-    focused_item = null;
-    last_clicked_item = null;
-
-    save_playlist(current_playlist_name);
-    localStorage.setItem("last_playlist", name);
-    await refresh_playlist_selector();
-    adjust_tool_visibility();
+    const targetPlaylist = state.playlistName;
+    const newItems = await addHandleItems(targetPlaylist, handles);
+    if (state.playlistName !== targetPlaylist) {
+        return;
+    }
+    state.items.push(...newItems);
+    if (!state.focusId && state.items.length > 0) {
+        state.focusId = state.items[0].id;
+    }
+    renderPlaylist();
+    renderToolbar();
 }
 
-async function playlist_rename() {
-    if (current_playlist_name === "default") return;
+async function saveSelectedFiles() {
+    const targets = state.items
+        .filter(
+            (item) => state.selectedIds.has(item.id)
+                && !item.saved
+                && state.savingStatus.get(item.id) !== 'saving',
+        )
+        .map((item) => ({ ...item }));
 
-    let newName = prompt("Enter new name for the playlist:", current_playlist_name);
-    if (!newName) return;
-    newName = newName.trim();
-    if (!newName || newName === current_playlist_name) return;
-
-    const playlists = await get_all_playlists();
-    if (playlists.includes(newName)) {
-        alert("A playlist with this name already exists.");
+    if (targets.length === 0) {
         return;
     }
 
-    const oldName = current_playlist_name;
-    var transaction = lvp_db.transaction(["playlist"], "readwrite");
-    var store = transaction.objectStore("playlist");
-    var get_request = store.get(oldName);
-
-    get_request.onsuccess = function(e) {
-        var playlistData = e.target.result;
-        if (playlistData) {
-            playlistData.name = newName;
-            store.put(playlistData);
-            store.delete(oldName);
-        }
-    };
-
-    transaction.oncomplete = async function() {
-        current_playlist_name = newName;
-        localStorage.setItem("last_playlist", newName);
-        await refresh_playlist_selector();
-    };
-}
-
-
-async function playlist_delete() {
-    if (current_playlist_name === "default") return;
-
-    if (!confirm(`Are you sure you want to delete the playlist "${current_playlist_name}"?`)) {
-        return;
+    for (const target of targets) {
+        state.savingStatus.set(target.id, 'saving');
     }
+    renderPlaylist();
+    renderToolbar();
 
-    delete_playlist_from_db(current_playlist_name);
-    await load_playlist_by_name("default");
-}
-
-function toggle_move_modal(force_hide) {
-    const modal = document.getElementById('move-modal');
-    if (force_hide || modal.classList.contains('is-visible')) {
-        modal.classList.remove('is-visible');
-    } else {
-        modal.classList.add('is-visible');
-    }
-}
-
-async function execute_move() {
-    const selector = document.getElementById("movePlaylistSelect");
-    const targetName = selector.value;
-    if (!targetName) return;
-
-    toggle_move_modal(true);
-
-    // Atomic Transaction for moving items
-    var transaction = lvp_db.transaction(["playlist"], "readwrite");
-    var store = transaction.objectStore("playlist");
-
-    var get_request = store.get(targetName);
-    get_request.onsuccess = function(e) {
-        var targetPlaylistData = e.target.result || { name: targetName, files: [] };
-        for (var d of items_to_move) {
-            targetPlaylistData.files.push({ id: d.myId, type: d.myType });
-        }
-        store.put(targetPlaylistData);
-
-        // Now update current playlist
-        var playlist_files = [];
-        var focus_id = null;
-        for (var d of playList.childNodes) {
-            if (!items_to_move.includes(d)) {
-                if (d.classList.contains('focused')) {
-                    focus_id = d.myId;
-                }
-                playlist_files.push({ "id": d.myId, "type": d.myType });
-            }
-        }
-        store.put({
-            "name": current_playlist_name,
-            "files": playlist_files,
-            "focus": focus_id
-        });
-    };
-
-    transaction.oncomplete = function() {
-        // Remove from current playlist UI
-        for (var d of items_to_move) {
-            if (d === focused_item) {
-                focused_item = null;
-            }
-            if (d === last_clicked_item) {
-                last_clicked_item = null;
-            }
-            playList.removeChild(d);
-        }
-        items_to_move = [];
-        adjust_tool_visibility();
-    };
-}
-
-async function playlist_move() {
-    items_to_move = [];
-    var children = Array.from(playList.childNodes);
-    for (var i = 0; i < children.length; i++) {
-        var d = children[i];
-        if (d.classList.contains('selected')) {
-            items_to_move.push(d);
-        }
-    }
-
-    if (items_to_move.length === 0) return;
-
-    const playlists = await get_all_playlists();
-    const otherPlaylists = playlists.filter(name => name !== current_playlist_name);
-
-    if (otherPlaylists.length === 0) {
-        alert("Create another playlist first to move videos.");
-        return;
-    }
-
-    const selector = document.getElementById("movePlaylistSelect");
-    selector.innerHTML = "";
-    for (const name of otherPlaylists) {
-        const option = document.createElement("option");
-        option.value = name;
-        option.textContent = name;
-        selector.appendChild(option);
-    }
-
-    toggle_move_modal(false);
-}
-
-async function initialize_all() {
-    videoPlay = document.getElementById("video");
-    if (videoPlay.textTracks) {
-        videoPlay.textTracks.addEventListener('addtrack', (e) => {
-            if (e.track.kind === 'chapters') {
-                handleChapterTrack(e.track);
-            }
-        });
-    }
-    videoPane = document.getElementById("videopane");
-    playList = document.getElementById("playlist");
-    playListPane = document.getElementById("playlistpane");
-    speedLabel = document.getElementById("speedLabel");
-    loopLabel = document.getElementById("loopLabel");
-    abLabel = document.getElementById("abLabel");
-    timeLabel = document.getElementById("timeLabel");
-    aspectLabel = document.getElementById("aspectLabel");
-    sizeLabel = document.getElementById("sizeLabel");
-
-    if ('serviceWorker' in navigator) {
+    const ready = [];
+    for (const target of targets) {
         try {
-            await navigator.serviceWorker.register('sw.js');
-            console.log('Service Worker Registered');
-        } catch (error) {
-            console.log('Service Worker Registration Failed');
-        }
-    }
-
-    try {
-        await initialize_db();
-
-        const allPlaylists = await get_all_playlists();
-        if (allPlaylists.includes("current") && !allPlaylists.includes("default")) {
-            const currentData = await new Promise((resolve) => {
-                var transaction = lvp_db.transaction(["playlist"], "readonly");
-                var store = transaction.objectStore("playlist");
-                var request = store.get("current");
-                request.onsuccess = (e) => resolve(e.target.result);
-            });
-            if (currentData) {
-                currentData.name = "default";
-                await new Promise((resolve) => {
-                    var transaction = lvp_db.transaction(["playlist"], "readwrite");
-                    var store = transaction.objectStore("playlist");
-                    store.put(currentData);
-                    store.delete("current");
-                    transaction.oncomplete = resolve;
-                });
-            }
-        }
-
-        if (!(await get_all_playlists()).includes("default")) {
-            await save_playlist("default");
-        }
-
-        current_playlist_name = localStorage.getItem("last_playlist") || "default";
-        await refresh_playlist_selector();
-        await load_playlist_by_name(current_playlist_name);
-    } catch (e) {
-        console.error("Failed to initialize database or load playlist:", e);
-    }
-
-    adjust_tool_visibility();
-
-    videoPlay.style.objectFit = 'contain';
-    videoPlay.addEventListener('ended', async function(e) {
-        if (videoPlay.myPlaying) {
-            var d = videoPlay.myPlaying;
-            update_video_playback_info(d.myId, d.myType, Date.now(), 0);
-            d.myLastPlayed.textContent = "Last played: " + new Date().toLocaleString();
-        }
-        if (await play_next(1) < 0)
-            showVideoPane(false);
-    });
-
-    window.addEventListener('keydown', function(e) {
-        if (document.activeElement === videoPlay &&
-            (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-            e.preventDefault();
-        }
-    }, true);
-
-    videoPlay.addEventListener('keydown', function(e) {
-        videoPlayKey(e);
-    });
-
-    document.addEventListener('fullscreenchange', function() {
-        if (document.fullscreenElement === videoPlay) {
-            document.exitFullscreen().then(() => {
-                videoPane.requestFullscreen();
-            });
-        }
-    });
-
-    videoPlay.addEventListener('pause', save_current_playback_info);
-
-    videoPlay.addEventListener('seeking', e => {
-        lastTime = -1;
-    });
-
-    videoPlay.addEventListener('timeupdate', e => {
-        timeupdate();
-    });
-
-    videoPlay.addEventListener('loadedmetadata', function(e) {
-        setAspectSizeInfo();
-        if (videoPlay.textTracks) {
-            for (let i = 0; i < videoPlay.textTracks.length; i++) {
-                if (videoPlay.textTracks[i].kind === 'chapters') {
-                    handleChapterTrack(videoPlay.textTracks[i]);
-                }
-            }
-        }
-    });
-
-    playListPane.addEventListener('keydown', function(e) {
-        playListKey(e);
-    });
-
-    // Auto-scrolling for drag and drop
-    playListPane.addEventListener('dragover', function(e) {
-        e.preventDefault();
-        const rect = playListPane.getBoundingClientRect();
-        const scrollThreshold = 50; // Pixels from the edge to start scrolling
-        const scrollSpeed = 10;    // Pixels per animation frame
-
-        if (e.clientY < rect.top + scrollThreshold) {
-            // Scroll up
-            if (!scrollInterval) {
-                scrollInterval = requestAnimationFrame(function scrollUp() {
-                    playListPane.scrollTop -= scrollSpeed;
-                    scrollInterval = requestAnimationFrame(scrollUp);
-                });
-            }
-        } else if (e.clientY > rect.bottom - scrollThreshold) {
-            // Scroll down
-            if (!scrollInterval) {
-                scrollInterval = requestAnimationFrame(function scrollDown() {
-                    playListPane.scrollTop += scrollSpeed;
-                    scrollInterval = requestAnimationFrame(scrollDown);
-                });
-            }
-        } else {
-            // Stop scrolling if not near edges
-            if (scrollInterval) {
-                cancelAnimationFrame(scrollInterval);
-                scrollInterval = null;
-            }
-        }
-    });
-
-    playListPane.addEventListener('dragleave', function() {
-        if (scrollInterval) {
-            cancelAnimationFrame(scrollInterval);
-            scrollInterval = null;
-        }
-    });
-
-    playListPane.addEventListener('drop', function() {
-        if (scrollInterval) {
-            cancelAnimationFrame(scrollInterval);
-            scrollInterval = null;
-        }
-    });
-
-    videoPlay.addEventListener('mousemove', resetHideControlsTimer);
-    videoPlay.addEventListener('play', resetHideControlsTimer);
-    videoPlay.addEventListener('pause', resetHideControlsTimer);
-
-    refocus = function(e) {
-        videoPlay.focus();
-    };
-    add_video_refocus_listeners();
-
-    window.addEventListener('resize', function(e) {
-        setVideoPlaySize();
-    });
-
-    showVideoPane(false);
-}
-
-function pretty_filesize(size) {
-    const kilo = 1024;
-    var scale = 1;
-    var unit = ['bytes', 'KB', 'MB', 'GB'];
-
-    while (1 < unit.length && scale * kilo < size) {
-        scale = scale * kilo;
-        unit.shift();
-    }
-    size = Number.parseFloat(size / scale).toFixed(2);
-    return `${size}${unit[0]}`
-}
-
-function add_to_playlist_by_id(type, id) {
-    return new Promise((resolve, reject) => {
-        var store_name = (type == "video") ? "videos" : "file_handles";
-        var transaction = lvp_db.transaction([store_name], "readonly");
-        var store = transaction.objectStore(store_name);
-        var request = store.get(id);
-
-        request.onsuccess = async function(e) {
-            var record = e.target.result;
-            if (!record) {
-                resolve();
-                return;
-            }
-
-            if (record.file) {
-                add_to_playlist(record.file, true, id, type);
-                resolve();
+            const file = await ensureFileAccess(target);
+            if (file) {
+                ready.push({ id: target.id, file });
             } else {
-                add_to_playlist(record.handle, false, id, type);
-                resolve();
+                state.savingStatus.set(target.id, 'error');
             }
-        };
-
-        request.onerror = function(e) {
-            reject(e);
-        };
-    });
-}
-
-function find_playlist_item_by_id(id) {
-    for (var child of playList.childNodes) {
-        if (child.myId == id) {
-            return child;
+        } catch (err) {
+            console.error(`Failed to read file "${target.name}":`, err);
+            state.savingStatus.set(target.id, 'error');
         }
     }
-    return null;
+
+    for (const { id, file } of ready) {
+        try {
+            const result = await saveItemBlob(id, file);
+            if (!result || !result.file) {
+                state.savingStatus.delete(id);
+                continue;
+            }
+            state.fileCache.set(id, result.file);
+            state.savingStatus.delete(id);
+            const liveItem = state.items.find((item) => item.id === id);
+            if (liveItem) {
+                Object.assign(liveItem, result.item);
+            }
+        } catch (err) {
+            console.error('Failed to store video in IndexedDB:', err);
+            state.savingStatus.set(id, 'error');
+        }
+    }
+
+    renderPlaylist();
+    renderToolbar();
 }
 
-async function add_to_playlist(file, is_saved, id, type) {
-    var d = document.createElement('div');
-    playList.appendChild(d);
-    d.draggable = true;
-    d.addEventListener('click', e => {
-        playlist_item_clicked(e);
-    });
-    d.addEventListener('dragstart', e => {
-        // If the dragged item isn't selected, clear selection and select it.
-        if (!d.classList.contains('selected')) {
-            for (var child of playList.childNodes) {
-                child.classList.remove('selected');
+async function removeSelectedItems() {
+    const removeIds = [];
+    let firstRemovedIndex = -1;
+    state.items.forEach((item, index) => {
+        if (state.selectedIds.has(item.id)) {
+            removeIds.push(item.id);
+            if (firstRemovedIndex === -1) {
+                firstRemovedIndex = index;
             }
-            d.classList.add('selected');
         }
+    });
+    if (removeIds.length === 0) {
+        return;
+    }
 
-        var selected_ids = [];
-        for (var child of playList.childNodes) {
-            if (child.classList.contains('selected')) {
-                selected_ids.push(child.myId);
+    const targetPlaylist = state.playlistName;
+    await removeItems(targetPlaylist, removeIds);
+    const removeSet = new Set(removeIds);
+    for (const id of removeSet) {
+        state.fileCache.delete(id);
+        state.savingStatus.delete(id);
+    }
+    if (state.playingId && removeSet.has(state.playingId)) {
+        clearVideoSource();
+    }
+    if (state.playlistName !== targetPlaylist) {
+        return;
+    }
+
+    state.items = state.items.filter((item) => !removeSet.has(item.id));
+    for (const id of removeSet) {
+        state.selectedIds.delete(id);
+    }
+    if (state.focusId && removeSet.has(state.focusId)) {
+        state.focusId = null;
+        state.lastRemovedIndex = firstRemovedIndex;
+    }
+    if (state.anchorId && removeSet.has(state.anchorId)) {
+        state.anchorId = null;
+    }
+    renderPlaylist();
+    renderToolbar();
+}
+
+async function openMoveModal() {
+    const moveIds = state.items
+        .filter((item) => state.selectedIds.has(item.id))
+        .map((item) => item.id);
+    if (moveIds.length === 0) {
+        return;
+    }
+
+    const playlists = await listPlaylists();
+    const others = playlists.filter((name) => name !== state.playlistName);
+    if (others.length === 0) {
+        alert('Create another playlist first to move videos.');
+        return;
+    }
+
+    state.pendingMoveIds = moveIds;
+    const fragment = document.createDocumentFragment();
+    for (const name of others) {
+        const option = document.createElement('option');
+        option.value = name;
+        option.textContent = name;
+        fragment.appendChild(option);
+    }
+    dom.movePlaylistSelect.replaceChildren(fragment);
+    openModal('move');
+}
+
+async function executeMove() {
+    const targetName = dom.movePlaylistSelect.value;
+    const moveIds = state.pendingMoveIds.slice();
+    const fromName = state.playlistName;
+    closeModal();
+    if (!targetName || moveIds.length === 0) {
+        return;
+    }
+
+    await moveItems(fromName, targetName, moveIds);
+    if (state.playlistName !== fromName) {
+        return;
+    }
+
+    const moveSet = new Set(moveIds);
+    state.items = state.items.filter((item) => !moveSet.has(item.id));
+    for (const id of moveSet) {
+        state.selectedIds.delete(id);
+    }
+    if (state.focusId && moveSet.has(state.focusId)) {
+        state.focusId = null;
+    }
+    if (state.anchorId && moveSet.has(state.anchorId)) {
+        state.anchorId = null;
+    }
+    renderPlaylist();
+    renderToolbar();
+}
+
+async function onPlaylistChange() {
+    const nextName = dom.playlistSelect.value;
+    if (nextName === state.playlistName) {
+        return;
+    }
+    saveCurrentPlaybackInfo();
+    await persistPlaylistOrder();
+    await loadPlaylistView(nextName);
+}
+
+async function handleNewPlaylist() {
+    const raw = prompt('Enter name for the new playlist:');
+    const name = raw?.trim();
+    if (!name) {
+        return;
+    }
+    const existing = await listPlaylists();
+    if (existing.includes(name)) {
+        alert('A playlist with this name already exists.');
+        return;
+    }
+
+    saveCurrentPlaybackInfo();
+    await persistPlaylistOrder();
+    await createPlaylist(name);
+    await loadPlaylistView(name);
+}
+
+async function handleRenamePlaylist() {
+    if (state.playlistName === DEFAULT_PLAYLIST) {
+        return;
+    }
+    const raw = prompt('Enter new name for the playlist:', state.playlistName);
+    const newName = raw?.trim();
+    if (!newName || newName === state.playlistName) {
+        return;
+    }
+    const existing = await listPlaylists();
+    if (existing.includes(newName)) {
+        alert('A playlist with this name already exists.');
+        return;
+    }
+
+    await renamePlaylist(state.playlistName, newName);
+    state.playlistName = newName;
+    localStorage.setItem(LAST_PLAYLIST_KEY, newName);
+    await refreshPlaylists();
+}
+
+async function handleDeletePlaylist() {
+    if (state.playlistName === DEFAULT_PLAYLIST) {
+        return;
+    }
+    if (!confirm(`Are you sure you want to delete the playlist "${state.playlistName}"?`)) {
+        return;
+    }
+    const removedIds = state.items.map((item) => item.id);
+    await deletePlaylist(state.playlistName);
+    for (const id of removedIds) {
+        state.fileCache.delete(id);
+        state.savingStatus.delete(id);
+    }
+    await loadPlaylistView(DEFAULT_PLAYLIST);
+}
+
+function selectRange(fromId, toId) {
+    const start = getItemIndex(fromId);
+    const end = getItemIndex(toId);
+    if (start === -1 || end === -1) {
+        return;
+    }
+    const [lo, hi] = start <= end ? [start, end] : [end, start];
+    state.selectedIds.clear();
+    for (let i = lo; i <= hi; i++) {
+        state.selectedIds.add(state.items[i].id);
+    }
+}
+
+function handlePlaylistClick(itemId, event) {
+    const hadFocus = state.focusId !== null;
+    state.focusId = itemId;
+    state.lastRemovedIndex = -1;
+
+    if (!hadFocus) {
+        state.anchorId = itemId;
+    } else if (event.shiftKey && state.anchorId) {
+        selectRange(state.anchorId, itemId);
+    } else if (event.ctrlKey) {
+        if (state.selectedIds.has(itemId)) {
+            state.selectedIds.delete(itemId);
+        } else {
+            state.selectedIds.add(itemId);
+        }
+        state.anchorId = itemId;
+    } else {
+        const wasOnlySelected = state.selectedIds.size === 1 && state.selectedIds.has(itemId);
+        state.selectedIds.clear();
+        if (!wasOnlySelected) {
+            state.selectedIds.add(itemId);
+        }
+        state.anchorId = itemId;
+    }
+
+    syncRowClasses();
+    renderToolbar();
+    persistPlaylistOrder();
+}
+
+function reorderSelectionByKey(direction) {
+    const selectedIndices = [];
+    state.items.forEach((item, index) => {
+        if (state.selectedIds.has(item.id)) {
+            selectedIndices.push(index);
+        }
+    });
+    if (selectedIndices.length === 0) {
+        return;
+    }
+
+    const first = selectedIndices[0];
+    const last = selectedIndices[selectedIndices.length - 1];
+    const isContiguous = selectedIndices.length === last - first + 1;
+
+    if (!isContiguous) {
+        const span = state.items.slice(first, last + 1);
+        const selected = span.filter((item) => state.selectedIds.has(item.id));
+        const unselected = span.filter((item) => !state.selectedIds.has(item.id));
+        const reordered = direction === 'up'
+            ? [...selected, ...unselected]
+            : [...unselected, ...selected];
+        state.items.splice(first, span.length, ...reordered);
+    } else if (direction === 'up' && first > 0) {
+        const [displaced] = state.items.splice(first - 1, 1);
+        state.items.splice(last, 0, displaced);
+    } else if (direction === 'down' && last < state.items.length - 1) {
+        const [displaced] = state.items.splice(last + 1, 1);
+        state.items.splice(first, 0, displaced);
+    } else {
+        return;
+    }
+
+    renderPlaylist();
+    persistPlaylistOrder();
+}
+
+function stopAutoScroll() {
+    if (state.scrollFrame !== null) {
+        cancelAnimationFrame(state.scrollFrame);
+        state.scrollFrame = null;
+    }
+}
+
+function startAutoScroll(delta) {
+    if (state.scrollFrame !== null) {
+        return;
+    }
+    const step = () => {
+        dom.playListPane.scrollTop += delta;
+        state.scrollFrame = requestAnimationFrame(step);
+    };
+    state.scrollFrame = requestAnimationFrame(step);
+}
+
+function wirePlaylistDragAndDrop() {
+    dom.playList.addEventListener('dragstart', (event) => {
+        const row = event.target.closest('.playlist-item');
+        if (!row) {
+            return;
+        }
+        const id = row.dataset.id;
+        if (!state.selectedIds.has(id)) {
+            state.selectedIds.clear();
+            state.selectedIds.add(id);
+            syncRowClasses();
+            renderToolbar();
+        }
+        for (const child of dom.playList.children) {
+            if (state.selectedIds.has(child.dataset.id)) {
                 child.classList.add('dragging');
             }
         }
-        e.dataTransfer.setData('text/plain', JSON.stringify(selected_ids));
+        event.dataTransfer.setData('text/plain', JSON.stringify(Array.from(state.selectedIds)));
     });
-    d.addEventListener('dragend', e => {
-        for (var child of playList.childNodes) {
-            child.classList.remove('dragging');
+
+    dom.playList.addEventListener('dragend', () => {
+        stopAutoScroll();
+        for (const child of dom.playList.children) {
+            child.classList.remove('dragging', 'dragover');
         }
     });
-    d.addEventListener('dragover', e => {
-        e.preventDefault();
-        d.classList.add('dragover');
-    });
-    d.addEventListener('dragleave', e => {
-        d.classList.remove('dragover');
-    });
-    d.addEventListener('drop', e => {
-        e.preventDefault();
-        d.classList.remove('dragover');
 
-        const selected_items = Array.from(playList.querySelectorAll('.selected'));
-        if (selected_items.length === 0) return;
+    dom.playList.addEventListener('dragover', (event) => {
+        const row = event.target.closest('.playlist-item');
+        if (!row) {
+            return;
+        }
+        event.preventDefault();
+        row.classList.add('dragover');
+    });
 
-        if (selected_items.includes(d)) {
+    dom.playList.addEventListener('dragleave', (event) => {
+        const row = event.target.closest('.playlist-item');
+        if (row && !row.contains(event.relatedTarget)) {
+            row.classList.remove('dragover');
+        }
+    });
+
+    dom.playList.addEventListener('drop', (event) => {
+        const row = event.target.closest('.playlist-item');
+        if (!row) {
+            return;
+        }
+        event.preventDefault();
+        row.classList.remove('dragover');
+        stopAutoScroll();
+
+        const targetId = row.dataset.id;
+        if (state.selectedIds.size === 0 || state.selectedIds.has(targetId)) {
             return;
         }
 
-        const fragment = document.createDocumentFragment();
-        for (const item of selected_items) {
-            fragment.appendChild(item);
+        const moving = state.items.filter((item) => state.selectedIds.has(item.id));
+        const remaining = state.items.filter((item) => !state.selectedIds.has(item.id));
+        const targetIndex = remaining.findIndex((item) => item.id === targetId);
+        if (targetIndex === -1) {
+            return;
         }
 
-        const rect = d.getBoundingClientRect();
-        const midpoint = rect.top + rect.height / 2;
-
-        if (e.clientY < midpoint) {
-            playList.insertBefore(fragment, d);
-        } else {
-            playList.insertBefore(fragment, d.nextSibling);
-        }
-
-        save_playlist(current_playlist_name);
-    });
-    var saving = document.createElement('div');
-    saving.setAttribute("class", "saving");
-    if (is_saved)
-        saving.textContent = '✅';
-
-    var name = document.createElement('div');
-    var filename = pretty_filename(file.name);
-    var filesize;
-
-    if (file.kind) {
-        filesize = file.kind;
-        d.myHandle = file;
-    } else {
-        filesize = pretty_filesize(file.size);
-        d.myFile = file;
-    }
-
-    name.setAttribute("class", "filename");
-    name.textContent = `${filename} (${filesize})`;
-
-    var last_played_el = document.createElement('div');
-    last_played_el.setAttribute("class", "last-played");
-    const playback_info = await get_video_playback_info(id, type);
-    if (playback_info.last_played_time) {
-        last_played_el.textContent = "Last played: " + new Date(playback_info.last_played_time).toLocaleString();
-    } else {
-        last_played_el.textContent = "Not played yet";
-    }
-
-    d.appendChild(saving);
-    d.appendChild(name);
-    d.appendChild(last_played_el);
-    d.mySaving = saving;
-    d.myName = name;
-    d.myLastPlayed = last_played_el;
-    d.myId = id;
-    d.myType = type;
-}
-
-var last_clicked_item = null;
-var focused_item = null;
-var last_removed_index = -1;
-
-function playlist_item_clicked(e) {
-    var clicked_item = e.currentTarget;
-    var was_something_focused = (focused_item !== null);
-
-    // First, manage focus
-    if (focused_item) {
-        focused_item.classList.remove('focused');
-    }
-    clicked_item.classList.add('focused');
-    focused_item = clicked_item;
-    last_removed_index = -1;
-    save_playlist(current_playlist_name);
-
-    if (!was_something_focused) {
-        last_clicked_item = clicked_item;
-        return;
-    }
-
-    // Next, manage selection
-    if (e.shiftKey && last_clicked_item) {
-        var children = Array.from(playList.childNodes);
-        var start = children.indexOf(last_clicked_item);
-        var end = children.indexOf(clicked_item);
-
-        if (start > end) {
-            [start, end] = [end, start];
-        }
-
-        // Deselect everything first for a clean selection range
-        for (var item of playList.childNodes) {
-            item.classList.remove('selected');
-        }
-
-        for (var i = start; i <= end; i++) {
-            children[i].classList.add('selected');
-        }
-    } else if (e.ctrlKey) {
-        clicked_item.classList.toggle('selected');
-        last_clicked_item = clicked_item;
-    } else {
-        for (var child of playList.childNodes) {
-            if (clicked_item === child) {
-                clicked_item.classList.toggle('selected');
-            } else {
-                child.classList.remove('selected');
-            }
-        }
-        last_clicked_item = clicked_item;
-    }
-    adjust_tool_visibility();
-}
-
-function get_all_keys(store) {
-    return new Promise((resolve, reject) => {
-        const request = store.getAllKeys();
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-    });
-}
-
-async function resurrect_orphaned_items() {
-    if (!lvp_db)
-        return;
-
-    const transaction = lvp_db.transaction(["videos", "file_handles", "playlist"], "readonly");
-    const videos_store = transaction.objectStore("videos");
-    const handles_store = transaction.objectStore("file_handles");
-    const playlist_store = transaction.objectStore("playlist");
-
-    const all_video_keys = await get_all_keys(videos_store);
-    const all_handle_keys = await get_all_keys(handles_store);
-
-    const referenced_video_ids = new Set();
-    const referenced_handle_ids = new Set();
-
-    // Scan ALL playlists for references
-    const request = playlist_store.openCursor();
-    request.onsuccess = async function(e) {
-        const cursor = e.target.result;
-        if (cursor) {
-            const playlist = cursor.value;
-            if (playlist && playlist.files) {
-                for (const file of playlist.files) {
-                    if (file.type === 'video') {
-                        referenced_video_ids.add(file.id);
-                    } else { // 'handle'
-                        referenced_handle_ids.add(file.id);
-                    }
-                }
-            }
-            cursor.continue();
-        } else {
-            // Cursor finished, now find orphans
-            const orphaned_video_keys = all_video_keys.filter(id => !referenced_video_ids.has(id));
-            for (const id of orphaned_video_keys) {
-                await add_to_playlist_by_id("video", id);
-            }
-
-            const orphaned_handle_keys = all_handle_keys.filter(id => !referenced_handle_ids.has(id));
-            for (const id of orphaned_handle_keys) {
-                await add_to_playlist_by_id("handle", id);
-            }
-        }
-    };
-}
-
-async function playlist_remove(e) {
-    var to_remove = [];
-    var children = Array.from(playList.childNodes);
-    var first_removed_index = -1;
-
-    for (var i = 0; i < children.length; i++) {
-        var d = children[i];
-        if (d.classList.contains('selected')) {
-            to_remove.push(d);
-            if (first_removed_index === -1) {
-                first_removed_index = i;
-            }
-        }
-    }
-
-    if (to_remove.length === 0) return;
-
-    // Phase 1: DB Transaction
-    var transaction = lvp_db.transaction(["videos", "file_handles", "playlist"], "readwrite");
-    var videos_store = transaction.objectStore("videos");
-    var handles_store = transaction.objectStore("file_handles");
-    var playlist_store = transaction.objectStore("playlist");
-
-    for (var d of to_remove) {
-        var store = (d.myType == "video") ? videos_store : handles_store;
-        store.delete(d.myId);
-    }
-
-    // Compute new playlist
-    var playlist_files = [];
-    var focus_id = null;
-    for (var d of playList.childNodes) {
-        if (!to_remove.includes(d)) {
-            if (d.classList.contains('focused')) {
-                focus_id = d.myId;
-            }
-            playlist_files.push({ "id": d.myId, "type": d.myType });
-        }
-    }
-
-    playlist_store.put({
-        "name": current_playlist_name,
-        "files": playlist_files,
-        "focus": focus_id
+        const rect = row.getBoundingClientRect();
+        const insertIndex = event.clientY < rect.top + rect.height / 2
+            ? targetIndex
+            : targetIndex + 1;
+        remaining.splice(insertIndex, 0, ...moving);
+        state.items = remaining;
+        renderPlaylist();
+        persistPlaylistOrder();
     });
 
-    transaction.oncomplete = async function() {
-        for (var d of to_remove) {
-            if (d === focused_item) {
-                focused_item = null;
-            }
-            playList.removeChild(d);
-            if (videoPlay.myPlaying === d) {
-                videoPlay.pause();
-                videoPlay.removeAttribute('src');
-                videoPlay.load();
-                videoPlay.myPlaying = null;
-            }
-        }
-
-        if (focused_item === null) {
-            last_removed_index = first_removed_index;
-        }
-
-        if (playList.childNodes.length == 0 && current_playlist_name === "default")
-            await resurrect_orphaned_items();
-
-        adjust_tool_visibility();
-    };
-}
-
-function adjust_tool_visibility() {
-    var tools = document.getElementById('tools');
-    var has_items = (playList.childNodes.length > 0);
-    var new_visibility = has_items ? 'visible' : 'hidden';
-
-    for (var tool of tools.childNodes) {
-        if (tool.classList && !tool.classList.contains('alwaysshown')) {
-            tool.style.visibility = new_visibility;
-        }
-    }
-
-    if (has_items) {
-        var has_selection = false;
-        var has_savable = false;
-        for (var child of playList.childNodes) {
-            if (child.nodeType === 1 && child.classList.contains('selected')) {
-                has_selection = true;
-                if (child.myType === 'handle') {
-                    has_savable = true;
-                }
-            }
-        }
-
-        const updateState = (id, enabled) => {
-            const el = document.getElementById(id);
-            if (el) {
-                el.style.opacity = enabled ? "1.0" : "0.3";
-                el.style.pointerEvents = enabled ? "auto" : "none";
-            }
-        };
-
-        updateState('moveTool', has_selection);
-        updateState('removeTool', has_selection);
-        updateState('saveTool', has_savable);
-    }
-}
-
-function find_next(offset) {
-    var l = playList.childNodes.length;
-    for (var i in playList.childNodes) {
-        if (videoPlay.myPlaying === playList.childNodes[i]) {
-            var current = parseInt(i);
-            var next = (parseInt(i) + offset + l) % l;
-
-            if (!videoPlay.myLoop && current + offset != next)
-                return -1;
-            return next;
-        }
-    }
-    return -1;
-}
-
-async function play_next(offset) {
-    var at = find_next(offset);
-    if (0 <= at)
-        await play_through(at, false);
-    return at;
-}
-
-function pretty_filename(filename) {
-    return filename.replace(/\.[a-z0-9]+$/, "");
-}
-
-function showVideoPane(please) {
-    if (please) {
-        playListPane.style.display = "none";
-        videoPane.style.display = "block";
-        videoPlay.focus();
-    } else {
-        playListPane.style.display = "block";
-        videoPane.style.display = "none";
-        if (document.fullscreenElement)
-            document.exitFullscreen();
-        playListPane.focus();
-        setApplicationTitle("");
-    }
-}
-
-async function play_through(at, continue_playing) {
-    save_current_playback_info();
-    willEndAtTime = false;
-    if (at < 0)
-        at = find_next(0);
-    if (at < 0)
-        at = 0;
-    if (!playList.childNodes.length || playList.childNodes.length <= at) {
-        showVideoPane(false);
-        return;
-    } else {
-        showVideoPane(true);
-    }
-
-    var d = playList.childNodes[at];
-    await setPlaying(d, continue_playing);
-
-    playListPane.style.display = "none";
-    videoPane.style.display = "block";
-    setVideoPlaySize();
-    add_video_refocus_listeners();
-    videoPlay.play();
-    show_info();
-}
-
-function setApplicationTitle(title) {
-    if (title == "")
-        title = "Local Video Player";
-    document.title = title;
-}
-
-async function ensure_file_access(item) {
-    if (item.myHandle) {
-        const hasPermission = await verify_permission(item.myHandle);
-        if (hasPermission) {
-            item.myFile = await item.myHandle.getFile();
-            item.myHandle = null;
+    dom.playListPane.addEventListener('dragover', (event) => {
+        event.preventDefault();
+        const rect = dom.playListPane.getBoundingClientRect();
+        if (event.clientY < rect.top + SCROLL_THRESHOLD_PX) {
+            startAutoScroll(-SCROLL_SPEED_PX);
+        } else if (event.clientY > rect.bottom - SCROLL_THRESHOLD_PX) {
+            startAutoScroll(SCROLL_SPEED_PX);
         } else {
-            console.log(`Permission denied for file handle: ${item.myHandle.name}`);
-            return false;
+            stopAutoScroll();
         }
-    }
-    return item.myFile != null;
+    });
+
+    dom.playListPane.addEventListener('dragleave', stopAutoScroll);
+    dom.playListPane.addEventListener('drop', stopAutoScroll);
 }
 
-async function setPlaying(d, continue_playing) {
-    if (!await ensure_file_access(d))
-        return;
-
-    var unchanged = (videoPlay.myPlaying == d);
-    if (!unchanged) {
-        var lastSpeed = videoPlay.playbackRate;
-        videoPlay.myPlaying = d;
-        videoPlay.setAttribute('src', URL.createObjectURL(d.myFile));
-        videoPlay.playbackRate = lastSpeed;
-
-        currentMarks = [];
-        lastTime = -1;
-        const marks = await get_video_marks(d.myId, d.myType);
-        currentMarks = marks || [];
-        currentMarks.sort((a, b) => a - b);
-
-        if (continue_playing) {
-            const playback_info = await get_video_playback_info(d.myId, d.myType);
-            if (playback_info.last_playback_position > 0) {
-                videoPlay.currentTime = playback_info.last_playback_position;
-            }
-        }
-    }
-    update_video_playback_info(d.myId, d.myType, Date.now(), videoPlay.currentTime);
-    setApplicationTitle(pretty_filename(d.myFile.name));
+function resetHideControlsTimer() {
+    dom.video.classList.remove('hide-controls');
+    clearTimeout(state.hideControlsTimeout);
+    const delay = dom.video.paused ? 5000 : 2000;
+    state.hideControlsTimeout = setTimeout(() => {
+        dom.video.classList.add('hide-controls');
+    }, delay);
 }
 
-function save_current_playback_info() {
-    if (videoPlay.myPlaying) {
-        var d = videoPlay.myPlaying;
-        update_video_playback_info(d.myId, d.myType, Date.now(), videoPlay.currentTime);
-        d.myLastPlayed.textContent = "Last played: " + new Date().toLocaleString();
+function setOverlayVisibility(visible) {
+    const value = visible ? 'visible' : 'hidden';
+    for (const label of dom.labels) {
+        label.style.visibility = value;
     }
 }
 
-function unshow_all() {
-    for (var e of document.getElementsByClassName("labelstring"))
-        e.style.visibility = "hidden";
+function showOverlay() {
+    clearTimeout(state.overlayTimeout);
+    state.overlayTimeout = null;
+    setOverlayVisibility(true);
 }
 
-function show_all() {
-    for (var e of document.getElementsByClassName("labelstring"))
-        e.style.visibility = "visible";
+function hideOverlay() {
+    clearTimeout(state.overlayTimeout);
+    state.overlayTimeout = null;
+    setOverlayVisibility(false);
 }
 
-function show_hidden(where, clearTime) {
-    if (clearTime < where.myClearTime)
-        return;
-    unshow_all();
+function flashOverlay(durationMs = OVERLAY_TIMEOUT_MS) {
+    clearTimeout(state.overlayTimeout);
+    setOverlayVisibility(true);
+    state.overlayTimeout = setTimeout(hideOverlay, durationMs);
 }
 
-function show_briefly(where, timeout) {
-    show_all();
-    where.myClearTime = Date.now() + timeout;
-    setTimeout(show_hidden, timeout, where, where.myClearTime);
-}
-
-function set_notification(where, text) {
-    where.textContent = text;
-    show_briefly(where, 5000);
+function setNotification(label, text) {
+    label.textContent = text;
+    flashOverlay();
 }
 
 function setVideoPlaySize() {
-    var width = window.innerWidth;
-    var height = window.innerHeight;
-    videoPlay.width = width;
-    videoPlay.height = height;
-
+    dom.video.width = window.innerWidth;
+    dom.video.height = window.innerHeight;
     setAspectSizeInfo();
 }
 
-function showPlaybackRate() {
-    var text = videoPlay.playbackRate.toFixed(2);
-    set_notification(speedLabel, "Speed: " + text);
-    willEndAtTime = undefined;
-}
-
-function showLoop() {
-    var text = videoPlay.myLoop ? "Loop" : "No Loop";
-    set_notification(loopLabel, text);
-}
-
-function showABLabel(text) {
-    set_notification(abLabel, text);
-}
-
-function showTitle() {
-    var d = videoPlay.myPlaying;
-    set_notification(titleLabel, pretty_filename(d.myFile.name));
-}
-
-function showTime() {
-    show_briefly(timeLabel, 5000);
-}
-
-function crt(a, b) {
-    var x = a;
-    var y = b;
-    while (b) {
-        var t = b;
-        b = a % b;
-        a = t;
-    }
-    x = x / a;
-    y = y / a;
-    return [x, y];
-}
-
-function ratio_string(a, b) {
-    if (!a || !b)
-        return "";
-
-    const fuzz = [0, -1, +1, -2, +2, -3, +3, -4, +4, -5, +5];
-    var bestxy = null;
-
-    for (var xf of fuzz) {
-        for (var yf of fuzz) {
-            var xy = crt(a + xf, b + yf);
-            var diff;
-
-            if (32 <= (xy[0] + xy[1]))
-                continue;
-
-            diff = Math.abs(a / b - xy[0] / xy[1]);
-
-            if (bestxy == null ||
-                diff < Math.abs(a / b - bestxy[0] / bestxy[1]))
-                bestxy = xy;
-        }
-    }
-
-    if (bestxy)
-        return `${bestxy[0]}:${bestxy[1]}`;
-    else
-        return `${a}:${b}`;
-}
-
 function setAspectSizeInfo() {
-    var ratio = ratio_string(videoPlay.videoWidth, videoPlay.videoHeight);
+    const vw = dom.video.videoWidth;
+    const vh = dom.video.videoHeight;
+    const ratio = ratioString(vw, vh);
 
-    if (videoPlay.style.objectFit == 'contain') {
-        var w = videoPlay.width;
-        var h = videoPlay.height;
-        var W = videoPlay.videoWidth;
-        var H = videoPlay.videoHeight;
-
-        if (w * H < W * h) {
-            /* 
-             * That is, "w / h < W / H", meaning that the container
-             * width is narrower than it needs to be to show the video
-             * at the full height.  We'd be using full container width
-             * but not full height.
-             */
-            h = Math.round(w * H / W);
-        } else {
-            /* The other way around */
-            w = Math.round(h * W / H);
+    if (dom.video.style.objectFit === 'contain') {
+        let w = dom.video.width;
+        let h = dom.video.height;
+        if (vw && vh) {
+            if (w * vh < vw * h) {
+                h = Math.round((w * vh) / vw);
+            } else {
+                w = Math.round((h * vw) / vh);
+            }
         }
-        aspectLabel.textContent = `contain (aspect) ${w} × ${h}`;
-    } else if (videoPlay.style.objectFit == 'none') {
-        aspectLabel.textContent = 'none (1-to-1)';
+        dom.aspectLabel.textContent = `contain (aspect) ${w} × ${h}`;
+    } else if (dom.video.style.objectFit === 'none') {
+        dom.aspectLabel.textContent = 'none (1-to-1)';
     } else {
-        var w = videoPlay.width;
-        var h = videoPlay.height;
-        aspectLabel.textContent = `fill (stretch) ${w} × ${h}`;
+        dom.aspectLabel.textContent = `fill (stretch) ${dom.video.width} × ${dom.video.height}`;
     }
 
-    sizeLabel.textContent =
-        `${videoPlay.videoWidth} × ${videoPlay.videoHeight} (${ratio})`;
+    dom.sizeLabel.textContent = `${vw} × ${vh} (${ratio})`;
+}
+
+function showInfo() {
+    const playing = getPlayingItem();
+    dom.speedLabel.textContent = `Speed: ${dom.video.playbackRate.toFixed(2)}`;
+    dom.loopLabel.textContent = state.loop ? 'Loop' : 'No Loop';
+    dom.titleLabel.textContent = playing ? prettyFilename(playing.name) : '';
+    dom.abLabel.textContent = playing && playing.marks.length > 0
+        ? `Marks: ${playing.marks.map(toHHMMSS).join(', ')}`
+        : '';
+    flashOverlay();
+}
+
+function toggleInfo() {
+    const visible = dom.labels.some((label) => label.style.visibility === 'visible');
+    if (visible) {
+        hideOverlay();
+    } else {
+        showInfo();
+        showOverlay();
+    }
+}
+
+function clearVideoSource() {
+    state.playSeq++;
+    state.playingId = null;
+    state.lastTime = -1;
+    state.willEndAtTime = null;
+    dom.video.pause();
+    dom.video.removeAttribute('src');
+    dom.video.load();
+    if (state.objectUrl) {
+        URL.revokeObjectURL(state.objectUrl);
+        state.objectUrl = null;
+    }
+}
+
+function setVideoSource(file) {
+    const nextUrl = URL.createObjectURL(file);
+    const prevUrl = state.objectUrl;
+    state.objectUrl = nextUrl;
+    dom.video.src = nextUrl;
+    if (prevUrl) {
+        URL.revokeObjectURL(prevUrl);
+    }
+}
+
+function saveCurrentPlaybackInfo(positionOverride) {
+    const item = getPlayingItem();
+    if (!item) {
+        return;
+    }
+    const now = Date.now();
+    const position = positionOverride !== undefined ? positionOverride : dom.video.currentTime;
+    item.lastPlayedTime = now;
+    item.lastPlaybackPosition = position;
+    updateItem(item.id, { lastPlayedTime: now, lastPlaybackPosition: position })
+        .catch((err) => console.error('Failed to save playback info:', err));
+
+    const label = dom.playList.querySelector(
+        `.playlist-item[data-id="${CSS.escape(item.id)}"] .last-played`,
+    );
+    if (label) {
+        label.textContent = formatLastPlayed(now);
+    }
+}
+
+function findNextIndex(offset) {
+    const len = state.items.length;
+    if (len === 0) {
+        return -1;
+    }
+    const current = getItemIndex(state.playingId);
+    if (current === -1) {
+        return -1;
+    }
+    const raw = current + offset;
+    if (!state.loop && (raw < 0 || raw >= len)) {
+        return -1;
+    }
+    return (raw + len) % len;
+}
+
+async function playAt(index, resume, saveOutgoing = true) {
+    if (state.items.length === 0 || index < 0 || index >= state.items.length) {
+        exitVideoMode(saveOutgoing);
+        return false;
+    }
+
+    const seq = ++state.playSeq;
+    const item = state.items[index];
+    const file = await ensureFileAccess(item);
+    if (seq !== state.playSeq || !file) {
+        return false;
+    }
+
+    if (saveOutgoing && state.playingId && state.playingId !== item.id) {
+        saveCurrentPlaybackInfo();
+    }
+
+    const switching = state.playingId !== item.id;
+    if (switching) {
+        const lastSpeed = dom.video.playbackRate;
+        state.playingId = item.id;
+        state.lastTime = -1;
+        state.willEndAtTime = null;
+        item.marks = [...item.marks].sort((a, b) => a - b);
+        setVideoSource(file);
+        dom.video.playbackRate = lastSpeed;
+        if (resume && item.lastPlaybackPosition > 0) {
+            dom.video.currentTime = item.lastPlaybackPosition;
+        }
+    }
+
+    saveCurrentPlaybackInfo();
+    setApplicationTitle(prettyFilename(item.name));
+    state.mode = 'video';
+    renderView();
+    dom.video.play().catch((err) => console.error('Playback failed:', err));
+    showInfo();
+    return true;
+}
+
+async function playNext(offset, saveOutgoing = true) {
+    const nextIndex = findNextIndex(offset);
+    if (nextIndex < 0) {
+        return false;
+    }
+    return playAt(nextIndex, false, saveOutgoing);
+}
+
+async function playFromFocus() {
+    if (state.items.length === 0) {
+        return;
+    }
+    const index = state.focusId ? getItemIndex(state.focusId) : 0;
+    await playAt(index >= 0 ? index : 0, true);
+}
+
+function exitVideoMode(savePosition = true) {
+    if (savePosition) {
+        saveCurrentPlaybackInfo();
+    }
+    if (state.playingId) {
+        state.focusId = state.playingId;
+    }
+    clearVideoSource();
+    hideOverlay();
+    state.mode = 'playlist';
+    renderPlaylist();
+    renderToolbar();
+    renderView();
+    persistPlaylistOrder();
 }
 
 function handleChapterTrack(track) {
-    if (handledTracks.has(track)) return;
+    if (handledTracks.has(track)) {
+        return;
+    }
     handledTracks.add(track);
-
     track.mode = 'hidden';
 
     const extract = () => {
-        if (!track.cues) return;
+        if (!track.cues || !Array.from(dom.video.textTracks).includes(track)) {
+            return;
+        }
+        const playing = getPlayingItem();
+        if (!playing) {
+            return;
+        }
         let changed = false;
-        for (let i = 0; i < track.cues.length; i++) {
-            const cue = track.cues[i];
-            if (!currentMarks.some(m => Math.abs(m - cue.startTime) < 0.1)) {
-                currentMarks.push(cue.startTime);
+        for (const cue of track.cues) {
+            if (!playing.marks.some((mark) => Math.abs(mark - cue.startTime) < 0.1)) {
+                playing.marks.push(cue.startTime);
                 changed = true;
             }
         }
         if (changed) {
-            currentMarks.sort((a, b) => a - b);
-            if (videoPlay.myPlaying) {
-                update_video_marks(videoPlay.myPlaying.myId, videoPlay.myPlaying.myType, currentMarks);
-            }
+            playing.marks.sort((a, b) => a - b);
+            updateItem(playing.id, { marks: playing.marks })
+                .catch((err) => console.error('Failed to save chapter marks:', err));
         }
     };
 
@@ -1212,525 +1091,501 @@ function handleChapterTrack(track) {
     extract();
 }
 
-function showAspect() {
-    show_briefly(aspectLabel, 5000);
-}
-
-function showSize() {
-    show_briefly(sizeLabel, 5000);
-}
-
-function show_info() {
-    showPlaybackRate();
-    showLoop();
-    showTitle();
-    showTime();
-    showAspect();
-    showSize();
-
-    if (currentMarks && currentMarks.length > 0) {
-        const marksStr = currentMarks.map(m => toHHMMSS(m)).join(', ');
-        showABLabel("Marks: " + marksStr);
-    } else {
-        showABLabel("");
+function handleTimeUpdate() {
+    if (dom.video.readyState < 4) {
+        dom.timeLabel.textContent = '';
+        return;
     }
-}
 
-function toggle_info() {
-    showing = false;
-    for (var e of document.getElementsByClassName("labelstring"))
-        if (e.style.visibility == "visible")
-            showing = true;
-    if (showing)
-        unshow_all();
-    else {
-        show_all();
-    }
-}
+    const time = dom.video.currentTime;
+    const duration = dom.video.duration;
+    const playing = getPlayingItem();
+    const marks = playing ? playing.marks : [];
 
-function toggleFullScreenVideo() {
-    videoPane.requestFullscreen().then(setVideoPlaySize);
-}
-
-function toHHMMSS (sec_num) {
-
-    sec_num     = Math.floor(sec_num);
-
-    var hours   = Math.floor(sec_num / 3600);
-    var minutes = Math.floor((sec_num - (hours * 3600)) / 60);
-    var seconds = sec_num - (hours * 3600) - (minutes * 60);
-
-    if (hours   < 10) {hours   = "0"+hours;}
-    if (minutes < 10) {minutes = "0"+minutes;}
-    if (seconds < 10) {seconds = "0"+seconds;}
-
-    if (hours == "00") {
-        return minutes + ':' + seconds;
-    }
-    return hours+':'+minutes+':'+seconds;
-}
-
-function timeupdate() {
-    if (videoPlay.readyState < 4) {
-        timeLabel.textContent = '';
-    } else {
-        const time = videoPlay.currentTime;
-
-        if (videoPlay.myLoop && lastTime !== -1 && time > lastTime) {
-            // Find if we crossed any mark.
-            // We use a small buffer (0.1s) to catch marks we just passed.
-            for (let i = 0; i < currentMarks.length; i++) {
-                const m = currentMarks[i];
-                if (m > lastTime && m <= time + 0.1) {
-                    let prev = (i > 0) ? currentMarks[i - 1] : 0;
-                    videoPlay.currentTime = prev;
-                    lastTime = prev;
-                    showABLabel(`Looping: ${toHHMMSS(prev)} - ${toHHMMSS(m)}`);
-                    return;
-                }
-            }
-            // Check end of video
-            if (time >= videoPlay.duration - 0.1 && lastTime < videoPlay.duration) {
-                let prev = (currentMarks.length > 0) ? currentMarks[currentMarks.length - 1] : 0;
-                videoPlay.currentTime = prev;
-                lastTime = prev;
-                showABLabel(`Looping: ${toHHMMSS(prev)} - End`);
+    if (state.loop && state.lastTime !== -1 && time > state.lastTime) {
+        for (let i = 0; i < marks.length; i++) {
+            const mark = marks[i];
+            if (mark > state.lastTime && mark <= time + 0.1) {
+                const prev = i > 0 ? marks[i - 1] : 0;
+                dom.video.currentTime = prev;
+                state.lastTime = prev;
+                setNotification(dom.abLabel, `Looping: ${toHHMMSS(prev)} - ${toHHMMSS(mark)}`);
                 return;
             }
         }
-        lastTime = time;
-
-        var current = toHHMMSS(time);
-        var total = toHHMMSS(videoPlay.duration);
-        var remaining = ((videoPlay.duration - videoPlay.currentTime) /
-                         videoPlay.playbackRate);
-
-        if (willEndAtTime === undefined) {
-            var dt = new Date();
-            var hhmmss = (dt.getHours() * 60 + dt.getMinutes()) * 60 + dt.getSeconds();
-            willEndAtTime = toHHMMSS(hhmmss + remaining);
+        if (Number.isFinite(duration) && time >= duration - 0.1 && state.lastTime < duration) {
+            const prev = marks.length > 0 ? marks[marks.length - 1] : 0;
+            dom.video.currentTime = prev;
+            state.lastTime = prev;
+            setNotification(dom.abLabel, `Looping: ${toHHMMSS(prev)} - End`);
+            return;
         }
-        remaining = toHHMMSS(remaining);
-        timeLabel.textContent =
-            `${current} / ${total} (${remaining} / ${willEndAtTime})`;
     }
+    state.lastTime = time;
+
+    const remainingSeconds = (duration - time) / dom.video.playbackRate;
+    if (state.willEndAtTime === null) {
+        const now = new Date();
+        const secondsOfDay = (now.getHours() * 60 + now.getMinutes()) * 60 + now.getSeconds();
+        state.willEndAtTime = toHHMMSS((secondsOfDay + remainingSeconds) % 86400);
+    }
+    dom.timeLabel.textContent =
+        `${toHHMMSS(time)} / ${toHHMMSS(duration)} (${toHHMMSS(remainingSeconds)} / ${state.willEndAtTime})`;
+}
+
+function adjustPlaybackRate(nextRate) {
+    const clamped = Math.min(2.0, Math.max(0.1, Math.round(nextRate * 10) / 10));
+    dom.video.playbackRate = clamped;
+    state.willEndAtTime = null;
+    setNotification(dom.speedLabel, `Speed: ${clamped.toFixed(2)}`);
+}
+
+function adjustVolume(delta) {
+    dom.video.volume = Math.min(1, Math.max(0, Math.round((dom.video.volume + delta) * 100) / 100));
+}
+
+function seekBy(delta) {
+    const maxTime = Number.isFinite(dom.video.duration) ? dom.video.duration : Infinity;
+    dom.video.currentTime = Math.min(maxTime, Math.max(0, dom.video.currentTime + delta));
+    resetHideControlsTimer();
+    flashOverlay();
 }
 
 function toggleAspect() {
-    /* C -> F -> N -> C -> F -> ... */
-    if (videoPlay.style.objectFit == 'contain')
-        videoPlay.style.objectFit = 'fill';
-    else if (videoPlay.style.objectFit == 'none')
-        videoPlay.style.objectFit = 'contain';
-    else
-        videoPlay.style.objectFit = 'none';
+    const next = { contain: 'fill', fill: 'none', none: 'contain' };
+    dom.video.style.objectFit = next[dom.video.style.objectFit] || 'contain';
     setAspectSizeInfo();
-    showAspect();
+    flashOverlay();
 }
 
-function toggleLoop() {
-    videoPlay.myLoop = videoPlay.myLoop ? false : true;
-    showLoop();
-}
-
-async function play_from_focus() {
-    if (focused_item) {
-        var children = Array.from(playList.childNodes);
-        var index = children.indexOf(focused_item);
-        await play_through(index, true);
-    } else if (playList.childNodes.length > 0) {
-        await play_through(0, true);
-    }
-}
-
-function move_selection(direction) {
-    const selected_items = Array.from(playList.querySelectorAll('.selected'));
-    if (selected_items.length === 0) return;
-
-    let insertion_point = null;
-
-    if (direction === 'down') {
-        const last = selected_items[selected_items.length - 1];
-        const target = last.nextSibling;
-        if (target) {
-            insertion_point = target.nextSibling;
-        } else {
-            return; // Already at the bottom
-        }
-    } else { // 'up'
-        const first = selected_items[0];
-        const target = first.previousSibling;
-        if (target) {
-            insertion_point = target;
-        } else {
-            return; // Already at the top
-        }
-    }
-
-    for (const item of selected_items) {
-        playList.insertBefore(item, insertion_point);
-    }
-
-    save_playlist(current_playlist_name);
-}
-
-async function playListKey(e) {
-    // Handle keys that should work regardless of playlist content
-    switch (e.key) {
-    case 'a':
-        if (e.ctrlKey) {
-            e.preventDefault();
-            for (var child of playList.childNodes) {
-                child.classList.add('selected');
-            }
-            // Set last_clicked_item to the last item for shift-selection consistency
-            if (playList.childNodes.length > 0) {
-                last_clicked_item = playList.lastChild;
-            }
-            adjust_tool_visibility();
-        }
-        return;
-    case 'Escape':
-        e.preventDefault();
-        for (var child of playList.childNodes) {
-            child.classList.remove('selected');
-        }
-        last_clicked_item = null;
-        adjust_tool_visibility();
-        return;
-    case 'o':
-        open_files();
-        return;
-    case 's':
-        save_selected_files();
-        return;
-    case 'm':
-        playlist_move();
-        return;
-    case 'x':
-        playlist_remove();
-        return;
-    case 'v':
-        await play_from_focus();
-        return;
-    }
-
-    // The rest of the keys only make sense if there are items in the playlist.
-    if (!playList.childNodes.length) {
-        return;
-    }
-
-    // For navigation and selection, we prevent default browser actions like scrolling.
-    var new_focus;
-    switch (e.key) {
-    case 'ArrowDown':
-    case 'ArrowUp':
-        e.preventDefault();
-
-        if (e.ctrlKey) {
-            const all_items = Array.from(playList.childNodes);
-            const selected_items = all_items.filter(item => item.classList.contains('selected'));
-
-            if (selected_items.length === 0) return;
-
-            const first_selected_index = all_items.indexOf(selected_items[0]);
-            const last_selected_index = all_items.indexOf(selected_items[selected_items.length - 1]);
-
-            const is_contiguous = (selected_items.length === (last_selected_index - first_selected_index + 1));
-
-            if (e.key === 'ArrowUp') {
-                if (!is_contiguous) {
-                    // Gather non-contiguous selection upwards
-                    const span_items = all_items.slice(first_selected_index, last_selected_index + 1);
-                    const non_selected_in_span = span_items.filter(item => !item.classList.contains('selected'));
-                    const insertion_point = selected_items[selected_items.length - 1].nextSibling;
-                    for (const item of non_selected_in_span) {
-                        playList.insertBefore(item, insertion_point);
-                    }
-                } else {
-                    // Move contiguous block upwards
-                    const insertion_point = all_items[first_selected_index].previousSibling;
-                    if (insertion_point) {
-                        const fragment = document.createDocumentFragment();
-                        for (const item of selected_items) {
-                            fragment.appendChild(item);
-                        }
-                        playList.insertBefore(fragment, insertion_point);
-                    }
-                }
-            } else { // ArrowDown
-                if (!is_contiguous) {
-                    // Gather non-contiguous selection downwards
-                    const span_items = all_items.slice(first_selected_index, last_selected_index + 1);
-                    const non_selected_in_span = span_items.filter(item => !item.classList.contains('selected'));
-                    const insertion_point = selected_items[0];
-                    for (const item of non_selected_in_span) {
-                        playList.insertBefore(item, insertion_point);
-                    }
-                } else {
-                    // Move contiguous block downwards
-                    const insertion_point = all_items[last_selected_index].nextSibling;
-                    if (insertion_point) {
-                        const fragment = document.createDocumentFragment();
-                        for (const item of selected_items) {
-                            fragment.appendChild(item);
-                        }
-                        playList.insertBefore(fragment, insertion_point.nextSibling);
-                    }
-                }
-            }
-            save_playlist(current_playlist_name);
-            return;
-        }
-
-        var current_focus = focused_item;
-        if (!current_focus) {
-            var children = playList.childNodes;
-            if (children.length === 0) return;
-
-            if (last_removed_index !== -1) {
-                if (e.key === 'ArrowDown') {
-                    var idx = Math.min(last_removed_index, children.length - 1);
-                    new_focus = children[idx];
-                } else { // ArrowUp
-                    var idx = Math.max(0, last_removed_index - 1);
-                    new_focus = children[idx];
-                }
-                last_removed_index = -1;
-            } else {
-                new_focus = playList.firstChild;
-            }
-        } else {
-            if (e.key === 'ArrowDown') {
-                new_focus = current_focus.nextSibling || current_focus;
-            } else {
-                new_focus = current_focus.previousSibling || current_focus;
-            }
-        }
-        if (!e.shiftKey) {
-            last_clicked_item = null; // Reset anchor on non-shift move
-        }
-        break;
-
-    case ' ': // Spacebar
-        e.preventDefault();
-        if (focused_item) {
-            focused_item.classList.toggle('selected');
-            last_clicked_item = focused_item;
-            last_removed_index = -1;
-            adjust_tool_visibility();
-        }
-        return; // No focus change
-
-    default:
-        return; // Let all other keys (like Ctrl+W) pass through
-    }
-
-    // Handle focus change and shift-selection
-    if (new_focus) { // This block only runs if we moved the focus
-        if (e.shiftKey) {
-            if (!last_clicked_item) {
-                last_clicked_item = focused_item || playList.firstChild;
-            }
-
-            // Reselect the range from the anchor to the new focus
-            var children = Array.from(playList.childNodes);
-            var start = children.indexOf(last_clicked_item);
-            var end = children.indexOf(new_focus);
-
-            if (start > end) { [start, end] = [end, start]; }
-
-            for (var item of playList.childNodes) {
-                item.classList.remove('selected');
-            }
-            for (var i = start; i <= end; i++) {
-                children[i].classList.add('selected');
-            }
-            adjust_tool_visibility();
-        }
-
-        if (new_focus !== focused_item) {
-            if (focused_item) {
-                focused_item.classList.remove('focused');
-            }
-            new_focus.classList.add('focused');
-            focused_item = new_focus;
-            last_removed_index = -1;
-            focused_item.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-            save_playlist(current_playlist_name);
-        }
-    }
-}
-
-async function videoPlayKey(e) {
-    switch (e.key) {
-    case '[':
-        if (0.2 <= videoPlay.playbackRate)
-            videoPlay.playbackRate -= 0.1;
-        showPlaybackRate();
-        break;
-    case '=':
-        videoPlay.playbackRate = 1;
-        showPlaybackRate();
-        break;
-    case ']':
-        if (videoPlay.playbackRate < 2.0)
-            videoPlay.playbackRate += 0.1;
-        showPlaybackRate();
-        break;
-    case 'ArrowRight':
-        videoPlay.currentTime += (e.shiftKey) ? 5 : 30;
-        resetHideControlsTimer();
-        showTime();
-        break;
-    case 'ArrowLeft':
-        videoPlay.currentTime -= (e.shiftKey) ? 1 : 10;
-        resetHideControlsTimer();
-        showTime();
-        break;
-    case 'a':
-        toggleAspect();
-        break;
-    case 'f':
-        toggleFullScreenVideo();
-        break;
-    case 'l':
-        toggleLoop();
-        break;
-    case 'r':
-        // Add mark
-        const timeAdd = videoPlay.currentTime;
-        if (!currentMarks.some(m => Math.abs(m - timeAdd) < 0.1)) {
-            currentMarks.push(timeAdd);
-            currentMarks.sort((a, b) => a - b);
-            update_video_marks(videoPlay.myPlaying.myId, videoPlay.myPlaying.myType, currentMarks);
-            showABLabel("Mark Set: " + toHHMMSS(timeAdd));
-        }
-        break;
-    case 'R':
-        // Delete mark
-        const threshold = 2;
-        const timeDel = videoPlay.currentTime;
-        let closestIndex = -1;
-        let minDiff = Infinity;
-
-        currentMarks.forEach((m, i) => {
-            const diff = Math.abs(m - timeDel);
-            if (diff < minDiff && diff < threshold) {
-                minDiff = diff;
-                closestIndex = i;
-            }
-        });
-
-        if (closestIndex !== -1) {
-            currentMarks.splice(closestIndex, 1);
-            update_video_marks(videoPlay.myPlaying.myId, videoPlay.myPlaying.myType, currentMarks);
-            showABLabel("Mark Deleted");
-        }
-        break;
-    case 'n':
-        await play_next(1);
-        break;
-    case 'N':
-        const timeNext = videoPlay.currentTime;
-        const next = currentMarks.find(m => m > timeNext + 0.1);
-        if (next !== undefined) {
-            videoPlay.currentTime = next;
-            showABLabel("Jump to: " + toHHMMSS(next));
-        }
-        break;
-    case 'o':
-        open_files();
-        break;
-    case 'p':
-        await play_next(-1);
-        break;
-    case 'P':
-        const timePrev = videoPlay.currentTime;
-        let jumpPrev = 0;
-        for (let i = currentMarks.length - 1; i >= 0; i--) {
-            if (currentMarks[i] < timePrev - 2) {
-                jumpPrev = currentMarks[i];
-                break;
-            } else if (currentMarks[i] < timePrev - 0.1) {
-                // If very close to current mark, go to the one before it
-                jumpPrev = (i > 0) ? currentMarks[i-1] : 0;
-                break;
-            }
-        }
-        videoPlay.currentTime = jumpPrev;
-        showABLabel("Jump to: " + toHHMMSS(jumpPrev));
-        break;
-    case '.':
-        if (videoPlay.paused)
-            toggle_info();
-        else
-            show_info();
-        break;
-    case 'q':
-        save_current_playback_info();
-        if (focused_item) {
-            focused_item.classList.remove('focused');
-        }
-        focused_item = videoPlay.myPlaying;
-        if (focused_item) {
-            focused_item.classList.add('focused');
-        }
-        remove_video_refocus_listeners();
-        videoPlay.pause();
-        videoPlay.removeAttribute('src'); // Clear the source
-        videoPlay.load(); // Reload the element to reset state
-        showVideoPane(false);
-        videoPlay.myPlaying = null; // Disassociate player from the item
-        save_playlist(current_playlist_name);
-        break;
-    default:
-        break;
-    }
-}
-
-function toggle_help_modal(force_hide) {
-    const modal = document.getElementById('help-modal');
-    const is_visible = modal.classList.contains('is-visible');
-
-    if (force_hide || is_visible) {
-        modal.classList.remove('is-visible');
+function toggleFullscreen() {
+    if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
     } else {
-        const is_video_mode = videoPane.style.display !== 'none';
-        document.getElementById('playlist-shortcuts').style.display = is_video_mode ? 'none' : 'block';
-        document.getElementById('video-shortcuts').style.display = is_video_mode ? 'block' : 'none';
-        modal.classList.add('is-visible');
+        dom.videoPane.requestFullscreen().then(setVideoPlaySize).catch(() => {});
     }
 }
 
-window.addEventListener('DOMContentLoaded', () => {
-    initialize_all();
-
-    const helpModal = document.getElementById('help-modal');
-    const helpCloseButton = helpModal.querySelector('.close-button');
-    helpCloseButton.addEventListener('click', () => toggle_help_modal(true));
-    helpModal.addEventListener('click', (e) => {
-        if (e.target === helpModal) {
-            toggle_help_modal(true);
-        }
-    });
-
-    const moveModal = document.getElementById('move-modal');
-    moveModal.addEventListener('click', (e) => {
-        if (e.target === moveModal) {
-            toggle_move_modal(true);
-        }
-    });
-});
-
-
-window.addEventListener('beforeunload', () => {
-    save_current_playback_info();
-    save_playlist(current_playlist_name);
-});
-
-document.addEventListener('keydown', (e) => {
-    if (e.key === '?') {
-        toggle_help_modal();
+function addMark() {
+    const playing = getPlayingItem();
+    if (!playing) {
+        return;
     }
-});
+    const now = dom.video.currentTime;
+    if (playing.marks.some((mark) => Math.abs(mark - now) < 0.1)) {
+        return;
+    }
+    playing.marks.push(now);
+    playing.marks.sort((a, b) => a - b);
+    updateItem(playing.id, { marks: playing.marks })
+        .catch((err) => console.error('Failed to save mark:', err));
+    setNotification(dom.abLabel, `Mark Set: ${toHHMMSS(now)}`);
+}
+
+function deleteMark() {
+    const playing = getPlayingItem();
+    if (!playing) {
+        return;
+    }
+    const now = dom.video.currentTime;
+    let closestIndex = -1;
+    let minDiff = Infinity;
+    playing.marks.forEach((mark, index) => {
+        const diff = Math.abs(mark - now);
+        if (diff < minDiff && diff < 2) {
+            minDiff = diff;
+            closestIndex = index;
+        }
+    });
+    if (closestIndex === -1) {
+        return;
+    }
+    playing.marks.splice(closestIndex, 1);
+    updateItem(playing.id, { marks: playing.marks })
+        .catch((err) => console.error('Failed to delete mark:', err));
+    setNotification(dom.abLabel, 'Mark Deleted');
+}
+
+function jumpToNextMark() {
+    const playing = getPlayingItem();
+    if (!playing) {
+        return;
+    }
+    const next = playing.marks.find((mark) => mark > dom.video.currentTime + 0.1);
+    if (next !== undefined) {
+        dom.video.currentTime = next;
+        setNotification(dom.abLabel, `Jump to: ${toHHMMSS(next)}`);
+    }
+}
+
+function jumpToPrevMark() {
+    const playing = getPlayingItem();
+    if (!playing) {
+        return;
+    }
+    const now = dom.video.currentTime;
+    let target = 0;
+    for (let i = playing.marks.length - 1; i >= 0; i--) {
+        if (playing.marks[i] < now - 2) {
+            target = playing.marks[i];
+            break;
+        }
+        if (playing.marks[i] < now - 0.1) {
+            target = i > 0 ? playing.marks[i - 1] : 0;
+            break;
+        }
+    }
+    dom.video.currentTime = target;
+    setNotification(dom.abLabel, `Jump to: ${toHHMMSS(target)}`);
+}
+
+function handleVideoKey(event) {
+    if (event.ctrlKey) {
+        return false;
+    }
+    switch (event.key) {
+        case ' ':
+            if (dom.video.paused) {
+                dom.video.play().catch((err) => console.error('Playback failed:', err));
+            } else {
+                dom.video.pause();
+            }
+            return true;
+        case 'm':
+            dom.video.muted = !dom.video.muted;
+            return true;
+        case 'ArrowUp':
+            adjustVolume(0.05);
+            return true;
+        case 'ArrowDown':
+            adjustVolume(-0.05);
+            return true;
+        case '[':
+            adjustPlaybackRate(dom.video.playbackRate - 0.1);
+            return true;
+        case '=':
+            adjustPlaybackRate(1.0);
+            return true;
+        case ']':
+            adjustPlaybackRate(dom.video.playbackRate + 0.1);
+            return true;
+        case 'ArrowRight':
+            seekBy(event.shiftKey ? 5 : 30);
+            return true;
+        case 'ArrowLeft':
+            seekBy(event.shiftKey ? -1 : -10);
+            return true;
+        case 'a':
+            toggleAspect();
+            return true;
+        case 'f':
+            toggleFullscreen();
+            return true;
+        case 'l':
+            state.loop = !state.loop;
+            setNotification(dom.loopLabel, state.loop ? 'Loop' : 'No Loop');
+            return true;
+        case 'r':
+            addMark();
+            return true;
+        case 'R':
+            deleteMark();
+            return true;
+        case 'n':
+            playNext(1);
+            return true;
+        case 'N':
+            jumpToNextMark();
+            return true;
+        case 'o':
+            openFiles();
+            return true;
+        case 'p':
+            playNext(-1);
+            return true;
+        case 'P':
+            jumpToPrevMark();
+            return true;
+        case '.':
+            if (dom.video.paused) {
+                toggleInfo();
+            } else {
+                showInfo();
+            }
+            return true;
+        case 'q':
+            exitVideoMode();
+            return true;
+        default:
+            return false;
+    }
+}
+
+function moveFocus(direction, extendSelection) {
+    const len = state.items.length;
+    if (len === 0) {
+        return;
+    }
+    const currentIndex = state.focusId ? getItemIndex(state.focusId) : -1;
+    let nextIndex;
+    if (currentIndex === -1) {
+        if (state.lastRemovedIndex !== -1) {
+            nextIndex = direction === 'down'
+                ? Math.min(state.lastRemovedIndex, len - 1)
+                : Math.max(0, state.lastRemovedIndex - 1);
+            state.lastRemovedIndex = -1;
+        } else {
+            nextIndex = 0;
+        }
+    } else if (direction === 'down') {
+        nextIndex = Math.min(len - 1, currentIndex + 1);
+    } else {
+        nextIndex = Math.max(0, currentIndex - 1);
+    }
+
+    const nextId = state.items[nextIndex].id;
+    if (extendSelection) {
+        if (!state.anchorId) {
+            state.anchorId = state.focusId ?? state.items[0].id;
+        }
+        selectRange(state.anchorId, nextId);
+        renderToolbar();
+    } else {
+        state.anchorId = null;
+    }
+
+    const changed = nextId !== state.focusId;
+    state.focusId = nextId;
+    if (changed) {
+        state.lastRemovedIndex = -1;
+    }
+    syncRowClasses();
+    if (changed) {
+        const row = dom.playList.children[nextIndex];
+        row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        persistPlaylistOrder();
+    }
+}
+
+function handlePlaylistKey(event) {
+    if (event.ctrlKey) {
+        if (event.key === 'a') {
+            state.selectedIds = new Set(state.items.map((item) => item.id));
+            state.anchorId = state.items.at(-1)?.id ?? null;
+            syncRowClasses();
+            renderToolbar();
+            return true;
+        }
+        if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+            reorderSelectionByKey(event.key === 'ArrowUp' ? 'up' : 'down');
+            return true;
+        }
+        return false;
+    }
+
+    switch (event.key) {
+        case 'Escape':
+            state.selectedIds.clear();
+            state.anchorId = null;
+            syncRowClasses();
+            renderToolbar();
+            return true;
+        case 'o':
+            openFiles();
+            return true;
+        case 's':
+            saveSelectedFiles();
+            return true;
+        case 'm':
+            openMoveModal();
+            return true;
+        case 'x':
+            removeSelectedItems();
+            return true;
+        case 'v':
+            playFromFocus();
+            return true;
+        case 'ArrowUp':
+        case 'ArrowDown':
+            if (state.items.length === 0) {
+                return false;
+            }
+            moveFocus(event.key === 'ArrowUp' ? 'up' : 'down', event.shiftKey);
+            return true;
+        case ' ':
+            if (state.items.length === 0) {
+                return false;
+            }
+            if (state.focusId) {
+                if (state.selectedIds.has(state.focusId)) {
+                    state.selectedIds.delete(state.focusId);
+                } else {
+                    state.selectedIds.add(state.focusId);
+                }
+                state.anchorId = state.focusId;
+                state.lastRemovedIndex = -1;
+                syncRowClasses();
+                renderToolbar();
+            }
+            return true;
+        default:
+            return false;
+    }
+}
+
+function handleGlobalKeyDown(event) {
+    if (event.isComposing || event.altKey || event.metaKey) {
+        return;
+    }
+
+    if (state.modal !== null) {
+        if (!event.ctrlKey && (event.key === 'Escape' || (event.key === '?' && state.modal === 'help'))) {
+            event.preventDefault();
+            closeModal();
+        }
+        return;
+    }
+
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    if (state.mode === 'playlist' && target?.closest('select, input, textarea, button')) {
+        return;
+    }
+
+    if (!event.ctrlKey && event.key === '?') {
+        event.preventDefault();
+        openModal('help');
+        return;
+    }
+
+    const handled = state.mode === 'video'
+        ? handleVideoKey(event)
+        : handlePlaylistKey(event);
+    if (handled) {
+        event.preventDefault();
+    }
+}
+
+function wireEvents() {
+    window.addEventListener('keydown', handleGlobalKeyDown, true);
+    window.addEventListener('resize', () => {
+        if (state.mode === 'video') {
+            setVideoPlaySize();
+        }
+    });
+
+    const flushPlayback = () => {
+        saveCurrentPlaybackInfo();
+    };
+    window.addEventListener('pagehide', flushPlayback);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+            flushPlayback();
+        }
+    });
+
+    dom.openBtn.addEventListener('click', openFiles);
+    dom.playBtn.addEventListener('click', playFromFocus);
+    dom.saveBtn.addEventListener('click', saveSelectedFiles);
+    dom.moveBtn.addEventListener('click', openMoveModal);
+    dom.removeBtn.addEventListener('click', removeSelectedItems);
+    dom.playlistSelect.addEventListener('change', onPlaylistChange);
+    dom.playlistNewBtn.addEventListener('click', handleNewPlaylist);
+    dom.playlistRenameBtn.addEventListener('click', handleRenamePlaylist);
+    dom.playlistDeleteBtn.addEventListener('click', handleDeletePlaylist);
+
+    dom.playList.addEventListener('click', (event) => {
+        const row = event.target.closest('.playlist-item');
+        if (row) {
+            handlePlaylistClick(row.dataset.id, event);
+        }
+    });
+    wirePlaylistDragAndDrop();
+
+    dom.helpCloseBtn.addEventListener('click', closeModal);
+    dom.helpModal.addEventListener('click', (event) => {
+        if (event.target === dom.helpModal) {
+            closeModal();
+        }
+    });
+    dom.moveModalCloseBtn.addEventListener('click', closeModal);
+    dom.moveCancelBtn.addEventListener('click', closeModal);
+    dom.moveConfirmBtn.addEventListener('click', executeMove);
+    dom.moveModal.addEventListener('click', (event) => {
+        if (event.target === dom.moveModal) {
+            closeModal();
+        }
+    });
+
+    dom.video.style.objectFit = 'contain';
+    dom.video.addEventListener('ended', async () => {
+        saveCurrentPlaybackInfo(0);
+        if (!await playNext(1, false)) {
+            exitVideoMode(false);
+        }
+    });
+    dom.video.addEventListener('pause', () => {
+        state.willEndAtTime = null;
+        saveCurrentPlaybackInfo();
+        resetHideControlsTimer();
+    });
+    dom.video.addEventListener('play', () => {
+        state.willEndAtTime = null;
+        resetHideControlsTimer();
+    });
+    dom.video.addEventListener('seeking', () => {
+        state.lastTime = -1;
+    });
+    dom.video.addEventListener('seeked', () => {
+        state.willEndAtTime = null;
+    });
+    dom.video.addEventListener('ratechange', () => {
+        state.willEndAtTime = null;
+    });
+    dom.video.addEventListener('mousemove', resetHideControlsTimer);
+    dom.video.addEventListener('timeupdate', handleTimeUpdate);
+    dom.video.addEventListener('loadedmetadata', () => {
+        setAspectSizeInfo();
+        for (const track of dom.video.textTracks || []) {
+            if (track.kind === 'chapters') {
+                handleChapterTrack(track);
+            }
+        }
+    });
+    dom.video.textTracks?.addEventListener('addtrack', (event) => {
+        if (event.track.kind === 'chapters') {
+            handleChapterTrack(event.track);
+        }
+    });
+
+    document.addEventListener('fullscreenchange', () => {
+        if (document.fullscreenElement === dom.video) {
+            document.exitFullscreen()
+                .then(() => dom.videoPane.requestFullscreen())
+                .catch(() => {});
+        }
+        setVideoPlaySize();
+    });
+}
+
+async function initialize() {
+    cacheDom();
+    wireEvents();
+    renderView();
+
+    if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('sw.js').catch((err) => {
+            console.log('Service Worker registration failed:', err);
+        });
+    }
+
+    try {
+        await openDb();
+        const savedName = localStorage.getItem(LAST_PLAYLIST_KEY) || DEFAULT_PLAYLIST;
+        await loadPlaylistView(savedName);
+    } catch (err) {
+        console.error('Failed to initialize database or load playlist:', err);
+        renderToolbar();
+    }
+}
+
+window.addEventListener('DOMContentLoaded', initialize);
