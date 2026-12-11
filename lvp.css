@@ -1,5 +1,9 @@
-body {
+html, body {
+    height: 100%;
     margin: 0px;
+}
+[hidden] {
+    display: none !important;
 }
 #videopane, #playlistpane {
     position: relative;
@@ -114,10 +118,6 @@ div#playlist > div {
 #playlistSelect {
     font-size: 14pt;
     vertical-align: middle;
-}
-div.selected {
-    display: inline;
-    width: 20px;
 }
 div.saving {
     flex-shrink: 0;
