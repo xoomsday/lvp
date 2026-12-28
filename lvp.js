@@ -57,6 +57,9 @@ const state = {
     scrollFrame: null,
     loadSeq: 0,
     playSeq: 0,
+    selectPointerActive: false,
+    videoPointerDown: false,
+    videoControlUsed: false,
 };
 
 function cacheDom() {
@@ -65,9 +68,6 @@ function cacheDom() {
     dom.playList = document.getElementById('playlist');
     dom.playListPane = document.getElementById('playlistpane');
     dom.tools = document.getElementById('tools');
-    dom.saveTool = document.getElementById('saveTool');
-    dom.moveTool = document.getElementById('moveTool');
-    dom.removeTool = document.getElementById('removeTool');
     dom.playlistSelect = document.getElementById('playlistSelect');
     dom.playlistNewBtn = document.getElementById('playlistNewBtn');
     dom.playlistRenameBtn = document.getElementById('playlistRenameBtn');
@@ -235,12 +235,6 @@ function syncRowClasses() {
     }
 }
 
-function setToolEnabled(labelEl, buttonEl, enabled) {
-    labelEl.style.opacity = enabled ? '1.0' : '0.3';
-    labelEl.style.pointerEvents = enabled ? 'auto' : 'none';
-    buttonEl.disabled = !enabled;
-}
-
 function renderToolbar() {
     const hasItems = state.items.length > 0;
     const visibility = hasItems ? 'visible' : 'hidden';
@@ -249,7 +243,11 @@ function renderToolbar() {
             tool.style.visibility = visibility;
         }
     }
+    dom.playBtn.disabled = !hasItems;
     if (!hasItems) {
+        dom.saveBtn.disabled = true;
+        dom.moveBtn.disabled = true;
+        dom.removeBtn.disabled = true;
         return;
     }
 
@@ -259,9 +257,9 @@ function renderToolbar() {
             && !item.saved
             && state.savingStatus.get(item.id) !== 'saving',
     );
-    setToolEnabled(dom.moveTool, dom.moveBtn, hasSelection);
-    setToolEnabled(dom.removeTool, dom.removeBtn, hasSelection);
-    setToolEnabled(dom.saveTool, dom.saveBtn, hasSavable);
+    dom.moveBtn.disabled = !hasSelection;
+    dom.removeBtn.disabled = !hasSelection;
+    dom.saveBtn.disabled = !hasSavable;
 }
 
 function renderPlaylistSelector() {
@@ -281,18 +279,30 @@ function renderPlaylistSelector() {
     dom.playlistRenameBtn.disabled = isDefault;
 }
 
+function focusPlaylist() {
+    if (state.mode === 'playlist' && state.modal === null) {
+        dom.playList.focus({ preventScroll: true });
+    }
+}
+
+function focusVideoPane() {
+    if (state.mode === 'video' && state.modal === null && document.activeElement !== dom.videoPane) {
+        dom.videoPane.focus({ preventScroll: true });
+    }
+}
+
 function renderView() {
     const isVideo = state.mode === 'video';
     dom.playListPane.hidden = isVideo;
     dom.videoPane.hidden = !isVideo;
     if (isVideo) {
         setVideoPlaySize();
-        dom.video.focus();
+        focusVideoPane();
     } else {
         if (document.fullscreenElement) {
             document.exitFullscreen().catch(() => {});
         }
-        dom.playListPane.focus();
+        focusPlaylist();
         setApplicationTitle('');
     }
 }
@@ -304,6 +314,7 @@ function openModal(kind) {
         dom.playlistShortcuts.style.display = isVideo ? 'none' : 'block';
         dom.videoShortcuts.style.display = isVideo ? 'block' : 'none';
         dom.helpModal.classList.add('is-visible');
+        dom.helpCloseBtn.focus();
     } else if (kind === 'move') {
         dom.moveModal.classList.add('is-visible');
         dom.movePlaylistSelect.focus();
@@ -319,9 +330,9 @@ function closeModal() {
     state.pendingMoveIds = [];
     state.modal = null;
     if (state.mode === 'video') {
-        dom.video.focus();
+        focusVideoPane();
     } else {
-        dom.playListPane.focus();
+        focusPlaylist();
     }
 }
 
@@ -422,6 +433,7 @@ async function openFiles() {
     }
     renderPlaylist();
     renderToolbar();
+    focusPlaylist();
 }
 
 async function saveSelectedFiles() {
@@ -479,6 +491,9 @@ async function saveSelectedFiles() {
 
     renderPlaylist();
     renderToolbar();
+    if (!document.activeElement || document.activeElement === document.body || document.activeElement === dom.saveBtn) {
+        focusPlaylist();
+    }
 }
 
 async function removeSelectedItems() {
@@ -523,6 +538,9 @@ async function removeSelectedItems() {
     }
     renderPlaylist();
     renderToolbar();
+    if (!document.activeElement || document.activeElement === document.body || document.activeElement === dom.removeBtn) {
+        focusPlaylist();
+    }
 }
 
 async function openMoveModal() {
@@ -583,23 +601,33 @@ async function executeMove() {
 
 async function onPlaylistChange() {
     const nextName = dom.playlistSelect.value;
+    const fromPointer = state.selectPointerActive;
+    state.selectPointerActive = false;
     if (nextName === state.playlistName) {
+        if (fromPointer) {
+            focusPlaylist();
+        }
         return;
     }
     saveCurrentPlaybackInfo();
     await persistPlaylistOrder();
     await loadPlaylistView(nextName);
+    if (fromPointer) {
+        focusPlaylist();
+    }
 }
 
 async function handleNewPlaylist() {
     const raw = prompt('Enter name for the new playlist:');
     const name = raw?.trim();
     if (!name) {
+        focusPlaylist();
         return;
     }
     const existing = await listPlaylists();
     if (existing.includes(name)) {
         alert('A playlist with this name already exists.');
+        focusPlaylist();
         return;
     }
 
@@ -607,6 +635,7 @@ async function handleNewPlaylist() {
     await persistPlaylistOrder();
     await createPlaylist(name);
     await loadPlaylistView(name);
+    focusPlaylist();
 }
 
 async function handleRenamePlaylist() {
@@ -616,11 +645,13 @@ async function handleRenamePlaylist() {
     const raw = prompt('Enter new name for the playlist:', state.playlistName);
     const newName = raw?.trim();
     if (!newName || newName === state.playlistName) {
+        focusPlaylist();
         return;
     }
     const existing = await listPlaylists();
     if (existing.includes(newName)) {
         alert('A playlist with this name already exists.');
+        focusPlaylist();
         return;
     }
 
@@ -628,6 +659,7 @@ async function handleRenamePlaylist() {
     state.playlistName = newName;
     localStorage.setItem(LAST_PLAYLIST_KEY, newName);
     await refreshPlaylists();
+    focusPlaylist();
 }
 
 async function handleDeletePlaylist() {
@@ -635,6 +667,7 @@ async function handleDeletePlaylist() {
         return;
     }
     if (!confirm(`Are you sure you want to delete the playlist "${state.playlistName}"?`)) {
+        focusPlaylist();
         return;
     }
     const removedIds = state.items.map((item) => item.id);
@@ -644,6 +677,7 @@ async function handleDeletePlaylist() {
         state.savingStatus.delete(id);
     }
     await loadPlaylistView(DEFAULT_PLAYLIST);
+    focusPlaylist();
 }
 
 function selectRange(fromId, toId) {
@@ -1055,6 +1089,12 @@ function exitVideoMode(savePosition = true) {
     renderPlaylist();
     renderToolbar();
     renderView();
+    if (state.focusId) {
+        const idx = getItemIndex(state.focusId);
+        if (idx >= 0) {
+            dom.playList.children[idx]?.scrollIntoView({ block: 'nearest' });
+        }
+    }
     persistPlaylistOrder();
 }
 
@@ -1433,12 +1473,33 @@ function handlePlaylistKey(event) {
     }
 }
 
+function trapModalTab(event) {
+    const modalEl = state.modal === 'move' ? dom.moveModal : dom.helpModal;
+    const focusables = Array.from(
+        modalEl.querySelectorAll('button:not(:disabled), select:not(:disabled), [tabindex="0"]'),
+    );
+    if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+    }
+    const currentIndex = focusables.indexOf(document.activeElement);
+    const nextIndex = event.shiftKey
+        ? (currentIndex <= 0 ? focusables.length - 1 : currentIndex - 1)
+        : (currentIndex === -1 || currentIndex >= focusables.length - 1 ? 0 : currentIndex + 1);
+    event.preventDefault();
+    focusables[nextIndex].focus();
+}
+
 function handleGlobalKeyDown(event) {
     if (event.isComposing || event.altKey || event.metaKey) {
         return;
     }
 
     if (state.modal !== null) {
+        if (event.key === 'Tab' && !event.ctrlKey) {
+            trapModalTab(event);
+            return;
+        }
         if (!event.ctrlKey && (event.key === 'Escape' || (event.key === '?' && state.modal === 'help'))) {
             event.preventDefault();
             closeModal();
@@ -1448,6 +1509,10 @@ function handleGlobalKeyDown(event) {
 
     const target = event.target instanceof HTMLElement ? event.target : null;
     if (state.mode === 'playlist' && target?.closest('select, input, textarea, button')) {
+        if (!event.ctrlKey && event.key === 'Escape') {
+            event.preventDefault();
+            focusPlaylist();
+        }
         return;
     }
 
@@ -1457,11 +1522,20 @@ function handleGlobalKeyDown(event) {
         return;
     }
 
+    if (state.mode === 'video' && !event.ctrlKey && event.key === 'Escape' && document.activeElement === dom.video) {
+        setTimeout(focusVideoPane, 0);
+        return;
+    }
+
     const handled = state.mode === 'video'
         ? handleVideoKey(event)
         : handlePlaylistKey(event);
     if (handled) {
         event.preventDefault();
+        event.stopPropagation();
+        if (state.mode === 'video' && document.activeElement === dom.video) {
+            focusVideoPane();
+        }
     }
 }
 
@@ -1488,6 +1562,15 @@ function wireEvents() {
     dom.saveBtn.addEventListener('click', saveSelectedFiles);
     dom.moveBtn.addEventListener('click', openMoveModal);
     dom.removeBtn.addEventListener('click', removeSelectedItems);
+    dom.playlistSelect.addEventListener('pointerdown', () => {
+        state.selectPointerActive = true;
+    });
+    dom.playlistSelect.addEventListener('keydown', () => {
+        state.selectPointerActive = false;
+    });
+    dom.playlistSelect.addEventListener('blur', () => {
+        state.selectPointerActive = false;
+    });
     dom.playlistSelect.addEventListener('change', onPlaylistChange);
     dom.playlistNewBtn.addEventListener('click', handleNewPlaylist);
     dom.playlistRenameBtn.addEventListener('click', handleRenamePlaylist);
@@ -1516,7 +1599,36 @@ function wireEvents() {
         }
     });
 
+    const noteVideoControlActivity = () => {
+        if (state.videoPointerDown) {
+            state.videoControlUsed = true;
+        } else if (document.activeElement === dom.video) {
+            focusVideoPane();
+        }
+    };
+    const releaseVideoPointer = () => {
+        if (!state.videoPointerDown) {
+            return;
+        }
+        const shouldRefocus = state.videoControlUsed;
+        state.videoPointerDown = false;
+        state.videoControlUsed = false;
+        if (shouldRefocus) {
+            setTimeout(focusVideoPane, 0);
+        }
+    };
+
     dom.video.style.objectFit = 'contain';
+    dom.video.addEventListener('pointerdown', () => {
+        state.videoPointerDown = true;
+        state.videoControlUsed = false;
+    });
+    window.addEventListener('pointerup', releaseVideoPointer);
+    window.addEventListener('pointercancel', releaseVideoPointer);
+    window.addEventListener('blur', () => {
+        state.videoPointerDown = false;
+        state.videoControlUsed = false;
+    });
     dom.video.addEventListener('ended', async () => {
         saveCurrentPlaybackInfo(0);
         if (!await playNext(1, false)) {
@@ -1527,17 +1639,22 @@ function wireEvents() {
         state.willEndAtTime = null;
         saveCurrentPlaybackInfo();
         resetHideControlsTimer();
+        noteVideoControlActivity();
     });
     dom.video.addEventListener('play', () => {
         state.willEndAtTime = null;
         resetHideControlsTimer();
+        noteVideoControlActivity();
     });
     dom.video.addEventListener('seeking', () => {
         state.lastTime = -1;
+        noteVideoControlActivity();
     });
     dom.video.addEventListener('seeked', () => {
         state.willEndAtTime = null;
+        noteVideoControlActivity();
     });
+    dom.video.addEventListener('volumechange', noteVideoControlActivity);
     dom.video.addEventListener('ratechange', () => {
         state.willEndAtTime = null;
     });
@@ -1561,7 +1678,10 @@ function wireEvents() {
         if (document.fullscreenElement === dom.video) {
             document.exitFullscreen()
                 .then(() => dom.videoPane.requestFullscreen())
-                .catch(() => {});
+                .catch(() => {})
+                .finally(focusVideoPane);
+        } else {
+            focusVideoPane();
         }
         setVideoPlaySize();
     });

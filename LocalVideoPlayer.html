@@ -10,39 +10,23 @@
   </head>
 
   <body>
-    <div id="playlistpane" tabindex="0">
+    <div id="playlistpane">
       <div id="tools">
-        <label title="Choose video files to play"
-               style="visibility: visible;" class="alwaysshown">
-          <div style="display:inline">📁</div>
-          <button id="openBtn"
-                  style="display:none"></button>
-        </label>
-        <label title="Play">
-          <div style="display:inline">▶</div>
-          <button id="playBtn"
-                  style="display:none"></button>
-        </label>
-        <label title="Save selected files" id="saveTool">
-          <div style="display:inline">💾</div>
-          <button id="saveBtn"
-                  style="display:none"></button>
-        </label>
-        <label title="Move selected videos to another playlist" id="moveTool">
-          <div style="display:inline">🚚</div>
-          <button id="moveBtn"
-                  style="display:none"></button>
-        </label>
-        <label title="Remove selected videos from the playlist" id="removeTool">
-          <div style="display:inline">🗑</div>
-          <button id="removeBtn"
-                  style="display:none"></button>
-        </label>
+        <button id="openBtn" type="button" class="tool-btn alwaysshown"
+                title="Choose video files to play">📁</button>
+        <button id="playBtn" type="button" class="tool-btn"
+                title="Play">▶</button>
+        <button id="saveBtn" type="button" class="tool-btn"
+                title="Save selected files">💾</button>
+        <button id="moveBtn" type="button" class="tool-btn"
+                title="Move selected videos to another playlist">🚚</button>
+        <button id="removeBtn" type="button" class="tool-btn"
+                title="Remove selected videos from the playlist">🗑</button>
         <div style="display: inline; position: absolute;
                     font-size: 8pt;
                     right: 2px; top: 0; opacity: 0.3"
              class="alwaysshown"
-             id="dateStamp">20261211.1428</div>
+             id="dateStamp">20261228.1316</div>
         <div id="playlist-controls" class="alwaysshown"
              style="display: inline-block; font-size: 14pt;
                     vertical-align: middle; margin-left: 10px;">
@@ -52,11 +36,11 @@
           <button id="playlistDeleteBtn" title="Delete playlist">🗑️</button>
         </div>
       </div>
-      <div id="playlist"></div>
+      <div id="playlist" tabindex="0" role="listbox" aria-label="Playlist"></div>
     </div>
 
-    <div id="videopane" hidden tabindex="1">
-      <video id="video" controls></video>
+    <div id="videopane" hidden tabindex="0">
+      <video id="video" controls tabindex="-1"></video>
       <div id="speedLabel" class="labelstring"></div>
       <div id="loopLabel" class="labelstring"></div>
       <div id="abLabel" class="labelstring"></div>
@@ -73,7 +57,7 @@
 
     <div id="move-modal" class="modal">
       <div class="modal-content" style="max-width: 400px;">
-        <span id="moveModalCloseBtn" class="close-button">&times;</span>
+        <button id="moveModalCloseBtn" type="button" class="close-button" aria-label="Close">&times;</button>
         <h2 style="margin-top: 0;">Move Tracks</h2>
         <p>Move selected tracks to:</p>
         <select id="movePlaylistSelect" style="width: 100%; margin-bottom: 20px;">
@@ -87,7 +71,7 @@
 
     <div id="help-modal" class="modal">
       <div class="modal-content">
-        <span class="close-button">&times;</span>
+        <button type="button" class="close-button" aria-label="Close">&times;</button>
         <h2>Keyboard Shortcuts</h2>
         <div class="shortcuts-grid">
           <div id="playlist-shortcuts" class="shortcut-category">

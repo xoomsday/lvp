@@ -1,4 +1,4 @@
-const CACHE_SERIAL = '24';
+const CACHE_SERIAL = '25';
 const CACHE_BASE = 'lvp-cache-';
 const CACHE_NAME = CACHE_BASE + CACHE_SERIAL;
 

@@ -20,6 +20,14 @@ html, body {
 #playlist {
     flex-grow: 1;
 }
+#playlist:focus,
+#videopane:focus {
+    outline: none;
+}
+#playlist:empty:focus-visible {
+    outline: 2px solid #000080;
+    outline-offset: -2px;
+}
 #videopane > video {
     position: absolute;
     width: 100%;
@@ -96,8 +104,23 @@ div#playlist > div {
     flex-shrink: 0;
     z-index: 1;
 }
-#tools > label {
+#tools > .tool-btn {
+    font-size: inherit;
+    line-height: 1;
+    padding: 0 2px;
+    margin: 0;
+    background: none;
+    border: none;
+    cursor: pointer;
+    vertical-align: middle;
     visibility: hidden;
+}
+#tools > .tool-btn.alwaysshown {
+    visibility: visible;
+}
+#tools > .tool-btn:disabled {
+    opacity: 0.3;
+    cursor: default;
 }
 #playlist-controls button {
     font-size: 14pt;
@@ -118,6 +141,12 @@ div#playlist > div {
 #playlistSelect {
     font-size: 14pt;
     vertical-align: middle;
+}
+#tools > .tool-btn:focus-visible,
+#playlist-controls button:focus-visible,
+#playlistSelect:focus-visible {
+    outline: 2px solid #000080;
+    outline-offset: 2px;
 }
 div.saving {
     flex-shrink: 0;
@@ -164,6 +193,11 @@ div#playlist > div.dragover {
 
 div#playlist > div.focused {
     outline: 2px solid #000080;
+    outline-offset: -2px;
+}
+
+#playlistpane:has(#tools :focus) #playlist > div.focused {
+    outline: 2px dashed #889;
 }
 
 .modal {
@@ -203,6 +237,10 @@ div#playlist > div.focused {
     font-size: 28px;
     font-weight: bold;
     cursor: pointer;
+    background: none;
+    border: none;
+    padding: 0;
+    line-height: 1;
 }
 
 .close-button:hover,
@@ -245,7 +283,7 @@ kbd {
     box-shadow: inset 0 -1px 0 #959da5;
 }
 
-.modal-content button {
+.modal-content button:not(.close-button) {
     font-size: 14pt;
     padding: 5px 10px;
     cursor: pointer;
@@ -254,7 +292,7 @@ kbd {
     border-radius: 4px;
 }
 
-.modal-content button:hover {
+.modal-content button:not(.close-button):hover {
     background: #ddd;
 }
 
